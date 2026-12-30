@@ -1,0 +1,22 @@
+{
+  "appId": "com.sgtb.platinumschool.erp",
+  "appName": "SGTB Platinum ERP",
+  "webDir": "dist",
+  "server": {
+    "url": "https://sgtb-platinum-school-erp.ai.studio",
+    "cleartext": false,
+    "allowNavigation": [
+      "sgtb-platinum-school-erp.ai.studio",
+      "*.ai.studio",
+      "*.run.app",
+      "accounts.google.com",
+      "*.firebaseapp.com",
+      "*.googleapis.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "backgroundColor": "#0B1F3A"
+  }
+}

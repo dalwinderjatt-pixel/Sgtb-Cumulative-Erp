@@ -1,0 +1,526 @@
+{
+  "entities": {
+    "SchoolCloudProfile": {
+      "title": "SchoolCloudProfile",
+      "description": "Metadata for a school synced to Firestore Free Tier for cross-device Principal viewing.",
+      "type": "object",
+      "properties": {
+        "schoolId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique alphanumeric slug identifying the school."
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the Admin owning this cloud workspace."
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 150,
+          "description": "Official school name."
+        },
+        "sessionName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 30,
+          "description": "Current academic session label (e.g., 2026-2027)."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "School campus address."
+        },
+        "principalName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name of the school Principal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when cloud workspace was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest metadata update."
+        }
+      },
+      "required": ["schoolId", "ownerUid", "schoolName", "sessionName", "createdAt", "updatedAt"]
+    },
+    "CloudMember": {
+      "title": "CloudMember",
+      "description": "Authorized cloud user membership linked to a school workspace for Principal read access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Admin", "Principal"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "Revoked"]
+        },
+        "addedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "addedByUid", "createdAt", "updatedAt"]
+    },
+    "CloudInvite": {
+      "title": "CloudInvite",
+      "description": "Pending Principal email authorization created by Admin and claimed via verified Google Sign-In.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Admin", "Principal"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Pending", "Claimed", "Revoked"]
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "claimedByUid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["inviteId", "email", "role", "status", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "CloudSnapshot": {
+      "title": "CloudSnapshot",
+      "description": "Compact school-wide summary snapshot synced from the ERP for quota-efficient remote Principal dashboards.",
+      "type": "object",
+      "properties": {
+        "schoolId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "snapshotId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 30
+        },
+        "examName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "totalStudents": {
+          "type": "number"
+        },
+        "presentToday": {
+          "type": "number"
+        },
+        "attendancePct": {
+          "type": "number"
+        },
+        "totalFeeCollected": {
+          "type": "number"
+        },
+        "totalFeeDue": {
+          "type": "number"
+        },
+        "totalFeeBilled": {
+          "type": "number"
+        },
+        "overallPassPct": {
+          "type": "number"
+        },
+        "overallAvgPct": {
+          "type": "number"
+        },
+        "defaulterCount": {
+          "type": "number"
+        },
+        "classStats": {
+          "type": "array",
+          "description": "Bounded list (<= 25) of class performance summaries."
+        },
+        "teacherStats": {
+          "type": "array",
+          "description": "Bounded list (<= 40) of teacher performance summaries."
+        },
+        "examStatusList": {
+          "type": "array",
+          "description": "Bounded list (<= 12) of exam lock/approval statuses."
+        },
+        "syncedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "schoolId",
+        "snapshotId",
+        "sessionName",
+        "examName",
+        "totalStudents",
+        "presentToday",
+        "attendancePct",
+        "totalFeeCollected",
+        "totalFeeDue",
+        "totalFeeBilled",
+        "overallPassPct",
+        "overallAvgPct",
+        "defaulterCount",
+        "classStats",
+        "teacherStats",
+        "examStatusList",
+        "syncedByUid",
+        "syncedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GlobalAdmin": {
+      "title": "GlobalAdmin",
+      "description": "Marker document designating a UID as a global ERP cloud administrator.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "AccessIndex": {
+      "title": "AccessIndex",
+      "description": "Email-keyed routing index mapping a verified Google email to its authorized institute schoolIds.",
+      "type": "object",
+      "properties": {
+        "emailKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "schoolIds": {
+          "type": "array",
+          "description": "Bounded list (<= 10) of authorized schoolId slugs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["emailKey", "email", "schoolIds", "createdAt", "updatedAt"]
+    },
+    "AccessEntry": {
+      "title": "AccessEntry",
+      "description": "Per-school routing entry under an email key so Operators, Owners, and Super Admins can index their own institute invites without cross-school array contention.",
+      "type": "object",
+      "properties": {
+        "emailKey": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Admin", "Principal"]
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["emailKey", "schoolId", "email", "role", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "CloudBackupMeta": {
+      "title": "CloudBackupMeta",
+      "description": "Metadata header for an immutable full ERP database backup stored in Firestore as chunked native documents.",
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sessionName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "schoolName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "totalChunks": {
+          "type": "number"
+        },
+        "totalRows": {
+          "type": "number"
+        },
+        "studentCount": {
+          "type": "number"
+        },
+        "teacherCount": {
+          "type": "number"
+        },
+        "classCount": {
+          "type": "number"
+        },
+        "marksCount": {
+          "type": "number"
+        },
+        "feeTxCount": {
+          "type": "number"
+        },
+        "attendanceCount": {
+          "type": "number"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "backupId",
+        "schoolId",
+        "sessionName",
+        "schoolName",
+        "totalChunks",
+        "totalRows",
+        "studentCount",
+        "teacherCount",
+        "classCount",
+        "marksCount",
+        "feeTxCount",
+        "attendanceCount",
+        "createdByUid",
+        "createdByName",
+        "createdAt"
+      ]
+    },
+    "CloudBackupChunk": {
+      "title": "CloudBackupChunk",
+      "description": "Bounded native-map chunk containing rows for a single allowlisted ERP table within a full cloud backup.",
+      "type": "object",
+      "properties": {
+        "backupId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "schoolId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "tableName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "rows": {
+          "type": "array",
+          "description": "Bounded list (<= 200) of native row maps for the table."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "backupId",
+        "schoolId",
+        "chunkIndex",
+        "tableName",
+        "rows",
+        "createdByUid",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/GlobalAdmin" },
+      "description": "Global admin marker documents checked via exists()."
+    },
+    "/accessIndex/{emailKey}": {
+      "schema": { "$ref": "#/entities/AccessIndex" },
+      "description": "Legacy per-email routing index so Operators and Principals auto-open their assigned institute(s)."
+    },
+    "/accessIndex/{emailKey}/schools/{schoolId}": {
+      "schema": { "$ref": "#/entities/AccessEntry" },
+      "description": "Per-school email routing entries writable by Super Admin, School Owner, or School Operator (Principal only)."
+    },
+    "/schools/{schoolId}": {
+      "schema": { "$ref": "#/entities/SchoolCloudProfile" },
+      "description": "School/institute workspace metadata documents."
+    },
+    "/schools/{schoolId}/members/{uid}": {
+      "schema": { "$ref": "#/entities/CloudMember" },
+      "description": "Authorized members (Operator/Admin and Principal) for an institute workspace."
+    },
+    "/schools/{schoolId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/CloudInvite" },
+      "description": "Email-based Operator and Principal invitations claimable with verified Google Auth."
+    },
+    "/schools/{schoolId}/snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/CloudSnapshot" },
+      "description": "Compact live KPI and exam performance snapshots for remote Principal access."
+    },
+    "/schools/{schoolId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackupMeta" },
+      "description": "Metadata headers for immutable full ERP database backups restricted to Admin/Owner/Operator."
+    },
+    "/schools/{schoolId}/backups/{backupId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CloudBackupChunk" },
+      "description": "Bounded chunk documents holding native rows for allowlisted ERP tables."
+    }
+  }
+}

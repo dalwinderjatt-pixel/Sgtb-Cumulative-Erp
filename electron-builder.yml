@@ -1,0 +1,33 @@
+appId: com.sgtbplatinum.schoolerp
+productName: SGTB Platinum School ERP
+copyright: Copyright © 2026 Shri Guru Teg Bahadur Platinum School, Barapura, Pilibhit
+asar: true
+npmRebuild: false
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+  - "!node_modules/**"
+  - "!dist/assets/aistudio/**"
+  - "!Bhullar5/**"
+  - "!data/**"
+  - "!**/*.db"
+  - "!**/*.db-*"
+  - "!**/*.zip"
+  - "!security_spec.md"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: SGTB-Platinum-School-ERP-Setup-${version}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: SGTB Platinum School ERP
+  deleteAppDataOnUninstall: false

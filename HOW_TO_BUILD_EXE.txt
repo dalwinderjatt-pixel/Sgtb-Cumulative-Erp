@@ -1,0 +1,30 @@
+SGTB PLATINUM SCHOOL ERP — AUTOMATED WINDOWS .EXE BUILDER GUIDE
+================================================================
+
+OPTION 1: Build EXE on Your Windows PC (Easiest — Double Click)
+----------------------------------------------------------------
+1. Install Node.js 22 LTS from https://nodejs.org/ (once).
+2. Extract this ZIP into a short folder path like C:\SGTB-ERP\
+3. Double-click BUILD_EXE.bat
+4. Wait 2–4 minutes (internet required ONLY during this build step).
+5. Your ready installer will appear inside:
+   C:\SGTB-ERP\release\SGTB-Platinum-School-ERP-Setup-1.0.0.exe
+
+OPTION 2: Automated EXE Build via GitHub Actions (No Windows PC tools needed)
+-----------------------------------------------------------------------------
+1. Upload/push this project to your GitHub repository.
+2. Open the "Actions" tab -> "Build Windows EXE Installer" -> "Run workflow".
+3. Download the generated .exe installer from Artifacts.
+
+IMPORTANT NOTES
+---------------
+- Offline Data Storage: Once installed, the .exe works 100% offline without internet.
+  All data is stored safely outside the app folder at:
+  %APPDATA%\SGTBPlatinumSchoolERP\database\sgtb_platinum_erp.db
+- Safe Updates: Installing a newer .exe or uninstalling NEVER deletes school data.
+  Automatic daily backups are created in %APPDATA%\SGTBPlatinumSchoolERP\backups\
+- Principal Cloud Snapshot & Full Cloud Backup/Restore:
+  Open Backup & Restore -> Free Cloud Sync -> Connect Google Account ->
+  "Push Live Snapshot to Cloud Now" or "Backup All Data to Cloud".
+  (One-time setup for EXE Google Sign-In: in Firebase Console -> Authentication ->
+  Settings -> Authorized domains, add: 127.0.0.1)

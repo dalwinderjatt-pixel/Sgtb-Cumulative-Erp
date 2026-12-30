@@ -1,0 +1,32 @@
+SHRI GURU TEG BAHADUR PLATINUM SCHOOL ERP — ANDROID APP / APK GUIDE
+==================================================================
+
+Option 1: INSTANT ANDROID APP (No APK Build Needed — 10 Seconds!)
+-----------------------------------------------------------------
+1. Publish this app in AI Studio, then open Chrome on your Android phone.
+2. Visit: https://sgtb-platinum-school-erp.ai.studio
+3. Tap the "Install App" button on screen (or Chrome menu ⋮ -> "Install app").
+4. SGTB ERP installs on your home screen with custom crest icon, offline banner,
+   and 100% native Google Sign-In support for Principal Cloud View.
+
+Option 2: REAL .APK FILE (Share via WhatsApp — Free GitHub Cloud Build)
+------------------------------------------------------------------------
+1. Push this project to GitHub (the ready-made `android-twa/` Android project
+   and `.github/workflows/build-android-apk.yml` are already included).
+2. On GitHub, open the "Actions" tab -> select "Build Android APK".
+3. Click "Run workflow" (takes ~2-3 minutes — no Android Studio needed on PC).
+4. When finished, download `SGTB-Platinum-School-ERP-Android-APK.zip` from
+   the Artifacts section at the bottom of the workflow run.
+5. Extract and install `SGTB-Platinum-School-ERP.apk` on any Android phone!
+
+Option 3: LOCAL ANDROID APK BUILD ON WINDOWS PC
+-----------------------------------------------
+If your Windows PC already has Java 17 JDK + Gradle + Android SDK installed,
+simply double-click `BUILD_APK.bat` to generate:
+  release-apk\SGTB-Platinum-School-ERP.apk
+
+Why Trusted Web Activity (TWA)?
+-------------------------------
+`android-twa/` packages SGTB Platinum ERP using Google's official Trusted Web
+Activity launcher instead of a restricted WebView, so Google Sign-In works
+cleanly for Principal Login without `403 disallowed_useragent` blocks.

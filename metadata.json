@@ -1,6 +1,7 @@
 {
   "name": "SGTB Platinum School ERP",
   "description": "Offline-first School ERP for Shri Guru Teg Bahadur Platinum School, Barapura, Pilibhit (Session 2026-2027) covering Students, Exams, Report Cards, Fees, Double-Entry Accounting, Timetable, Exam Seating, and Backups.",
+  "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
