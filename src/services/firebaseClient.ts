@@ -25,6 +25,8 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { erpRpc } from './apiClient';
+import { optimizeImageDataUrl } from '../utils/imageOptimize';
 
 export const DEFAULT_SCHOOL_ID = 'sgtb-platinum';
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'dalwinderjatt@gmail.com';
@@ -33,7 +35,7 @@ const app = initializeApp(firebaseConfig);
 /* CRITICAL: Always pass explicit firestoreDatabaseId rather than relying on (default) */
 export const db = initializeFirestore(
   app,
-  { experimentalForceLongPolling: true },
+  { experimentalAutoDetectLongPolling: true },
   firebaseConfig.firestoreDatabaseId
 );
 export const auth = getAuth(app);
@@ -517,21 +519,32 @@ export async function claimPendingInviteForSchool(
   }
 
   const invitesPath = `schools/${schoolId}/invites`;
+  let invSnap;
   try {
     const q = query(
       collection(db, invitesPath),
       where('email', '==', user.email.toLowerCase()),
       limit(10)
     );
-    const invSnap = await getDocs(q);
-    if (invSnap.empty) return { ok: false, role: null };
+    invSnap = await getDocs(q);
+  } catch (error) {
+    // School workspace may not exist yet or user is not listed in this school's invites
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('Missing or insufficient permissions') || msg.includes('permission-denied')) {
+      return { ok: false, role: null };
+    }
+    handleFirestoreError(error, OperationType.LIST, invitesPath);
+  }
 
-    const invDoc = invSnap.docs.find((d) => d.data()?.status === 'Pending');
-    if (!invDoc) return { ok: false, role: null };
-    const invData = invDoc.data();
-    const role: 'Admin' | 'Principal' = invData?.role === 'Admin' ? 'Admin' : 'Principal';
-    const inviteId = invDoc.id;
+  if (!invSnap || invSnap.empty) return { ok: false, role: null };
 
+  const invDoc = invSnap.docs.find((d) => d.data()?.status === 'Pending');
+  if (!invDoc) return { ok: false, role: null };
+  const invData = invDoc.data();
+  const role: 'Admin' | 'Principal' = invData?.role === 'Admin' ? 'Admin' : 'Principal';
+  const inviteId = invDoc.id;
+
+  try {
     // Atomic batch: update invite Pending -> Claimed AND create member doc matching exact invite role
     const batch = writeBatch(db);
     batch.update(doc(db, invitesPath, inviteId), {
@@ -556,13 +569,6 @@ export async function claimPendingInviteForSchool(
   }
 }
 
-const LEGACY_FALLBACK_SCHOOL_IDS = [
-  DEFAULT_SCHOOL_ID,
-  'sgtb-institute-1',
-  'sgtb-institute-2',
-  'sgtb-institute-3',
-];
-
 export async function resolveUserInstitutes(user: User): Promise<CloudInstitute[]> {
   if (isCloudSuperAdmin(user)) {
     const all = await listAllInstitutes();
@@ -571,8 +577,7 @@ export async function resolveUserInstitutes(user: User): Promise<CloudInstitute[
 
   const urlSchoolId = getUrlSchoolId();
   const indexedIds = await getMyAccessIndexIds(user);
-  // Check URL school and indexed schools first; fall back to default & legacy quick-setup IDs
-  // so principals authorized via older EXE builds can still sign in from the base URL.
+  // Check URL school, accessIndex schools, and the primary default school ID (avoid probing uncreated legacy IDs)
   const primaryCandidates = Array.from(
     new Set([
       ...(urlSchoolId ? [urlSchoolId] : []),
@@ -582,7 +587,7 @@ export async function resolveUserInstitutes(user: User): Promise<CloudInstitute[
   ).slice(0, 10);
 
   const authorized: CloudInstitute[] = [];
-  const checkCandidate = async (sid: string) => {
+  for (const sid of primaryCandidates) {
     try {
       const claim = await claimPendingInviteForSchool(sid);
       if (claim.ok && claim.role) {
@@ -600,21 +605,51 @@ export async function resolveUserInstitutes(user: User): Promise<CloudInstitute[
     } catch (err) {
       console.warn(`Institute check skipped for "${sid}":`, err);
     }
-  };
-
-  for (const sid of primaryCandidates) {
-    await checkCandidate(sid);
-  }
-
-  if (authorized.length === 0) {
-    for (const sid of LEGACY_FALLBACK_SCHOOL_IDS) {
-      if (primaryCandidates.includes(sid)) continue;
-      await checkCandidate(sid);
-    }
   }
 
   return authorized;
 }
+
+export async function resolveActiveGoogleSchoolId(user: User): Promise<{
+  schoolId: string;
+  role: 'Admin' | 'Principal';
+  institutes: CloudInstitute[];
+}> {
+  const urlSchoolId = getUrlSchoolId();
+  const list = await resolveUserInstitutes(user);
+
+  if (isCloudSuperAdmin(user)) {
+    const pickedId =
+      (urlSchoolId && urlSchoolId) ||
+      list.find((i) => i.schoolId === DEFAULT_SCHOOL_ID)?.schoolId ||
+      list[0]?.schoolId ||
+      DEFAULT_SCHOOL_ID;
+    return {
+      schoolId: pickedId,
+      role: 'Admin',
+      institutes: list,
+    };
+  }
+
+  if (list.length === 0) {
+    throw new Error(
+      `Google email (${user.email || 'unknown'}) abhi kisi institute mein authorized nahi hai. Pehle Super Admin (${BOOTSTRAPPED_ADMIN_EMAIL}) se Backup & Restore → Free Cloud Sync mein is email ko Operator (Admin) ya Principal ke roop mein Authorize karein.`
+    );
+  }
+
+  const picked =
+    (urlSchoolId && list.find((i) => i.schoolId === urlSchoolId)) ||
+    list.find((i) => i.schoolId === DEFAULT_SCHOOL_ID) ||
+    list[0];
+
+  return {
+    schoolId: picked.schoolId,
+    role: picked.role === 'Admin' ? 'Admin' : 'Principal',
+    institutes: list,
+  };
+}
+
+const ensuredWorkspaces = new Map<string, string>();
 
 export async function ensureSchoolWorkspace(
   schoolId: string,
@@ -623,18 +658,25 @@ export async function ensureSchoolWorkspace(
     sessionName: string;
     address?: string;
     principalName?: string;
-  }
+  },
+  options?: { force?: boolean }
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Please sign in with Google first.');
+  const schoolName = clampStr(meta.schoolName || 'SHRI GURU TEG BAHADUR PLATINUM SCHOOL', 150, 'School');
+  const sessionName = clampStr(meta.sessionName || '2026-2027', 30, '2026-2027');
+  const address = clampStr(meta.address || '', 300);
+  const principalName = clampStr(meta.principalName || '', 120);
+  const cacheKey = `${user.uid}|${schoolName}|${sessionName}|${address}|${principalName}`;
+
+  if (!options?.force && ensuredWorkspaces.get(schoolId) === cacheKey) {
+    return;
+  }
+
   const path = `schools/${schoolId}`;
   const ref = doc(db, 'schools', schoolId);
   try {
     const snap = await getDoc(ref);
-    const schoolName = clampStr(meta.schoolName || 'SHRI GURU TEG BAHADUR PLATINUM SCHOOL', 150, 'School');
-    const sessionName = clampStr(meta.sessionName || '2026-2027', 30, '2026-2027');
-    const address = clampStr(meta.address || '', 300);
-    const principalName = clampStr(meta.principalName || '', 120);
 
     if (!snap.exists()) {
       await setDoc(ref, {
@@ -648,14 +690,23 @@ export async function ensureSchoolWorkspace(
         updatedAt: serverTimestamp(),
       });
     } else if (isCloudSuperAdmin(user) || snap.data()?.ownerUid === user.uid) {
-      await updateDoc(ref, {
-        schoolName,
-        sessionName,
-        address,
-        principalName,
-        updatedAt: serverTimestamp(),
-      });
+      const existing = snap.data();
+      if (
+        existing?.schoolName !== schoolName ||
+        existing?.sessionName !== sessionName ||
+        (existing?.address || '') !== address ||
+        (existing?.principalName || '') !== principalName
+      ) {
+        await updateDoc(ref, {
+          schoolName,
+          sessionName,
+          address,
+          principalName,
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
+    ensuredWorkspaces.set(schoolId, cacheKey);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -801,6 +852,16 @@ export async function authorizeInstituteEmail(
 
   // Ensure the per-school access entry exists for ALL managers (Super Admin, Owner, Operator)
   try {
+    if (isCloudSuperAdmin(user)) {
+      const existingProf = await getSchoolProfile(schoolId);
+      if (!existingProf) {
+        await ensureSchoolWorkspace(schoolId, {
+          schoolName: 'SHRI GURU TEG BAHADUR PLATINUM SCHOOL',
+          sessionName: '2026-2027',
+        });
+      }
+    }
+
     // Reactivate existing revoked member with same email, or skip creating duplicate pending invite
     const existingAccess = await listSchoolAccess(schoolId).catch(() => ({ invites: [], members: [] }));
     const existingMember = existingAccess.members.find(
@@ -1010,8 +1071,21 @@ export interface CloudBackupExportPayload {
 }
 
 const MAX_ROWS_PER_CHUNK = 200;
-const MAX_CHUNK_EST_BYTES = 550000;
+const MAX_CHUNK_EST_BYTES = 700000;
 const MAX_CHUNKS_PER_BACKUP = 1000;
+const MAX_BATCH_OPS = 25;
+const MAX_BATCH_EST_BYTES = 4_000_000;
+const PARALLEL_BATCH_LIMIT = 4;
+const AUTO_SYNC_EXCLUDED_TABLES = new Set(['marks_audit_log']);
+
+const optimizedImageCache = new Map<string, string>();
+
+function getImageCacheKey(mediaField: string, dataUrl: string): string {
+  const len = dataUrl.length;
+  const head = dataUrl.slice(0, 64);
+  const tail = dataUrl.slice(-64);
+  return `${mediaField}:${len}:${head}:${tail}`;
+}
 
 function sanitizeRowForFirestore(row: Record<string, any>): Record<string, string | number | boolean | null> {
   const clean: Record<string, string | number | boolean | null> = {};
@@ -1031,7 +1105,9 @@ function sanitizeRowForFirestore(row: Record<string, any>): Record<string, strin
 
 function estimateBytes(obj: unknown): number {
   try {
-    return new Blob([JSON.stringify(obj)]).size;
+    const str = JSON.stringify(obj);
+    // Conservative UTF-8 overhead estimate without allocating Blob objects per row
+    return Math.ceil(str.length * 1.1) + 16;
   } catch {
     return 1024;
   }
@@ -1061,7 +1137,8 @@ export async function listCloudBackups(schoolId: string): Promise<CloudBackupMet
 export async function uploadFullCloudBackup(
   schoolId: string,
   exportData: CloudBackupExportPayload,
-  onProgress?: (status: string) => void
+  onProgress?: (status: string) => void,
+  options?: { isAutoSync?: boolean }
 ): Promise<CloudBackupMeta> {
   const user = auth.currentUser;
   if (!user) throw new Error('Please sign in with Google first.');
@@ -1073,9 +1150,54 @@ export async function uploadFullCloudBackup(
     });
   }
 
-  const chunks: Array<{ chunkIndex: number; tableName: string; rows: Array<Record<string, any>> }> = [];
-  for (const [tableName, rawRows] of Object.entries(exportData.tables || {})) {
-    if (!ALLOWED_BACKUP_TABLES.has(tableName) || !Array.isArray(rawRows) || rawRows.length === 0) {
+  // Ensure Principal, Building, and Logo pics in school_profile are web-optimized so all 3 fit safely inside 1 Firestore chunk
+  const preparedTables: Record<string, Array<Record<string, any>>> = { ...(exportData.tables || {}) };
+  if (Array.isArray(preparedTables.school_profile) && preparedTables.school_profile.length > 0) {
+    const optimizedProfiles = [];
+    for (const profRow of preparedTables.school_profile) {
+      const nextRow: Record<string, any> = { ...profRow };
+      const fieldPairs: Array<[string, 'logoData' | 'buildingImageData' | 'principalPhotoData']> = [
+        ['logo_data', 'logoData'],
+        ['building_image_data', 'buildingImageData'],
+        ['principal_photo_data', 'principalPhotoData'],
+      ];
+      for (const [dbCol, mediaField] of fieldPairs) {
+        const val = nextRow[dbCol];
+        if (typeof val === 'string' && val.startsWith('data:image/')) {
+          const cacheKey = getImageCacheKey(mediaField, val);
+          let optimized = optimizedImageCache.get(cacheKey);
+          if (optimized === undefined) {
+            optimized = await optimizeImageDataUrl(val, mediaField);
+            if (optimizedImageCache.size > 20) optimizedImageCache.clear();
+            optimizedImageCache.set(cacheKey, optimized);
+          }
+          if (optimized.length <= 260_000) {
+            nextRow[dbCol] = optimized;
+          } else {
+            nextRow[dbCol] = '';
+            exportData.strippedMediaCount = (exportData.strippedMediaCount || 0) + 1;
+          }
+        }
+      }
+      optimizedProfiles.push(nextRow);
+    }
+    preparedTables.school_profile = optimizedProfiles;
+  }
+
+  const skipTables = options?.isAutoSync ? AUTO_SYNC_EXCLUDED_TABLES : null;
+  const chunks: Array<{
+    chunkIndex: number;
+    tableName: string;
+    rows: Array<Record<string, any>>;
+    estBytes: number;
+  }> = [];
+  for (const [tableName, rawRows] of Object.entries(preparedTables)) {
+    if (
+      !ALLOWED_BACKUP_TABLES.has(tableName) ||
+      skipTables?.has(tableName) ||
+      !Array.isArray(rawRows) ||
+      rawRows.length === 0
+    ) {
       continue;
     }
     let currentRows: Array<Record<string, any>> = [];
@@ -1088,7 +1210,12 @@ export async function uploadFullCloudBackup(
         currentRows.length > 0 &&
         (currentRows.length >= MAX_ROWS_PER_CHUNK || currentBytes + rowBytes > MAX_CHUNK_EST_BYTES)
       ) {
-        chunks.push({ chunkIndex: chunks.length, tableName, rows: currentRows });
+        chunks.push({
+          chunkIndex: chunks.length,
+          tableName,
+          rows: currentRows,
+          estBytes: currentBytes,
+        });
         currentRows = [];
         currentBytes = 0;
       }
@@ -1096,7 +1223,12 @@ export async function uploadFullCloudBackup(
       currentBytes += rowBytes;
     }
     if (currentRows.length > 0) {
-      chunks.push({ chunkIndex: chunks.length, tableName, rows: currentRows });
+      chunks.push({
+        chunkIndex: chunks.length,
+        tableName,
+        rows: currentRows,
+        estBytes: currentBytes,
+      });
     }
   }
 
@@ -1104,7 +1236,8 @@ export async function uploadFullCloudBackup(
     throw new Error(`Backup exceeds free cloud chunk limit (${chunks.length} > ${MAX_CHUNKS_PER_BACKUP}).`);
   }
 
-  const backupId = `bkp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const prefix = options?.isAutoSync ? 'bkp_auto' : 'bkp';
+  const backupId = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const metaPath = `schools/${schoolId}/backups/${backupId}`;
   const metaDoc: CloudBackupMeta = {
     backupId,
@@ -1133,35 +1266,79 @@ export async function uploadFullCloudBackup(
     handleFirestoreError(error, OperationType.CREATE, metaPath);
   }
 
-  const writtenChunkIds: string[] = [];
-  const BATCH_SIZE = 10;
-  try {
-    for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
-      const slice = chunks.slice(i, i + BATCH_SIZE);
-      onProgress?.(`Uploading cloud backup (${Math.min(i + slice.length, chunks.length)}/${chunks.length} parts)...`);
-      const batch = writeBatch(db);
-      for (const ch of slice) {
-        const chunkId = `c_${String(ch.chunkIndex).padStart(4, '0')}`;
-        batch.set(doc(db, 'schools', schoolId, 'backups', backupId, 'chunks', chunkId), {
-          backupId,
-          schoolId,
-          chunkIndex: ch.chunkIndex,
-          tableName: ch.tableName,
-          rows: ch.rows,
-          createdByUid: user.uid,
-          createdAt: serverTimestamp(),
-        });
-        writtenChunkIds.push(chunkId);
-      }
-      await batch.commit();
+  // Group chunks into byte-aware batches (stays safely below Firestore 10 MiB commit limit)
+  const batches: Array<typeof chunks> = [];
+  let currentBatch: typeof chunks = [];
+  let currentBatchBytes = 0;
+  for (const ch of chunks) {
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length >= MAX_BATCH_OPS || currentBatchBytes + ch.estBytes > MAX_BATCH_EST_BYTES)
+    ) {
+      batches.push(currentBatch);
+      currentBatch = [];
+      currentBatchBytes = 0;
     }
+    currentBatch.push(ch);
+    currentBatchBytes += ch.estBytes;
+  }
+  if (currentBatch.length > 0) batches.push(currentBatch);
+
+  const writtenChunkIds: string[] = [];
+  let uploadedCount = 0;
+  try {
+    for (let i = 0; i < batches.length; i += PARALLEL_BATCH_LIMIT) {
+      const wave = batches.slice(i, i + PARALLEL_BATCH_LIMIT);
+      const results = await Promise.allSettled(
+        wave.map(async (slice) => {
+          const batch = writeBatch(db);
+          for (const ch of slice) {
+            const chunkId = `c_${String(ch.chunkIndex).padStart(4, '0')}`;
+            batch.set(doc(db, 'schools', schoolId, 'backups', backupId, 'chunks', chunkId), {
+              backupId,
+              schoolId,
+              chunkIndex: ch.chunkIndex,
+              tableName: ch.tableName,
+              rows: ch.rows,
+              createdByUid: user.uid,
+              createdAt: serverTimestamp(),
+            });
+            writtenChunkIds.push(chunkId);
+          }
+          await batch.commit();
+          uploadedCount += slice.length;
+          onProgress?.(`Uploading cloud backup (${uploadedCount}/${chunks.length} parts)...`);
+        })
+      );
+      const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (failed) {
+        throw failed.reason;
+      }
+    }
+
+    if (options?.isAutoSync) {
+      // Run stale auto-backup cleanup in the background so sync finishes immediately
+      void (async () => {
+        try {
+          const all = await listCloudBackups(schoolId);
+          const autoBackups = all.filter((b) => b.backupId.startsWith('bkp_auto_'));
+          await Promise.allSettled(
+            autoBackups.slice(3).map((stale) => deleteCloudBackup(schoolId, stale.backupId))
+          );
+        } catch {
+          // Non-fatal cleanup
+        }
+      })();
+    }
+
     return metaDoc;
   } catch (error) {
     // Best-effort cleanup of partial backup so incomplete backups aren't left behind
     try {
-      for (let i = 0; i < writtenChunkIds.length; i += BATCH_SIZE) {
+      const CLEANUP_BATCH_SIZE = 50;
+      for (let i = 0; i < writtenChunkIds.length; i += CLEANUP_BATCH_SIZE) {
         const b = writeBatch(db);
-        for (const cid of writtenChunkIds.slice(i, i + BATCH_SIZE)) {
+        for (const cid of writtenChunkIds.slice(i, i + CLEANUP_BATCH_SIZE)) {
           b.delete(doc(db, 'schools', schoolId, 'backups', backupId, 'chunks', cid));
         }
         await b.commit();
@@ -1219,7 +1396,7 @@ export async function deleteCloudBackup(schoolId: string, backupId: string): Pro
       limit(MAX_CHUNKS_PER_BACKUP)
     );
     const snap = await getDocs(q);
-    const BATCH_SIZE = 25;
+    const BATCH_SIZE = 50;
     for (let i = 0; i < snap.docs.length; i += BATCH_SIZE) {
       const batch = writeBatch(db);
       for (const d of snap.docs.slice(i, i + BATCH_SIZE)) {
@@ -1232,3 +1409,178 @@ export async function deleteCloudBackup(schoolId: string, backupId: string): Pro
     handleFirestoreError(error, OperationType.DELETE, metaPath);
   }
 }
+
+export async function getLatestCloudBackupMeta(schoolId: string): Promise<CloudBackupMeta | null> {
+  const prof = await getSchoolProfile(schoolId);
+  if (!prof) return null;
+  try {
+    const list = await listCloudBackups(schoolId);
+    return list[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function pushSnapshotForCurrentDb(
+  schoolId: string,
+  sessionId?: number,
+  mastersInput?: any,
+  instituteName?: string
+): Promise<void> {
+  const m = mastersInput || (await erpRpc('masters:getAll', sessionId ? { sessionId } : {}));
+  const sid =
+    sessionId ||
+    m?.sessions?.find((s: any) => s.isCurrent)?.id ||
+    m?.sessions?.[0]?.id ||
+    2;
+  const activeSessionName =
+    m?.sessions?.find((s: any) => s.id === sid)?.name || '2026-2027';
+  const defaultExam = m?.exams?.find((e: any) => e.code === 'HY') || m?.exams?.[0];
+  const examId = defaultExam?.id || 0;
+
+  const [dash, analysis, eligibility] = await Promise.all([
+    erpRpc('dashboard:get', { sessionId: sid, examId }),
+    erpRpc('results:meritAndAnalysis', { sessionId: sid, examId, weakThreshold: 33 }),
+    examId ? erpRpc('fees:eligibility', { sessionId: sid, examId }).catch(() => []) : Promise.resolve([]),
+  ]);
+
+  const defaulterCount = Array.isArray(eligibility)
+    ? eligibility.filter((r: any) => r.isDefaulter).length
+    : 0;
+
+  await pushCloudSnapshot(schoolId, {
+    schoolName:
+      instituteName ||
+      m?.profile?.schoolName ||
+      'SHRI GURU TEG BAHADUR PLATINUM SCHOOL',
+    sessionName: activeSessionName,
+    address: m?.profile?.address || '',
+    principalName: m?.profile?.principalName || '',
+    examName: defaultExam?.name || 'Half Yearly',
+    dash,
+    analysis,
+    exams: m?.exams || [],
+    defaulterCount,
+  });
+}
+
+export async function runFullCloudSyncOnce(
+  schoolId: string,
+  sessionId?: number,
+  mastersInput?: any,
+  options?: { isAutoSync?: boolean; onProgress?: (status: string) => void }
+): Promise<CloudBackupMeta> {
+  const exportData = (await erpRpc('backups:exportFullData')) as CloudBackupExportPayload;
+  const user = auth.currentUser;
+  if (user && isCloudSuperAdmin(user)) {
+    await ensureSchoolWorkspace(schoolId, {
+      schoolName: exportData.schoolName,
+      sessionName: exportData.sessionName,
+    });
+  }
+  // Upload full backup and refresh Principal live snapshot in parallel
+  const [meta] = await Promise.all([
+    uploadFullCloudBackup(schoolId, exportData, options?.onProgress, {
+      isAutoSync: options?.isAutoSync,
+    }),
+    pushSnapshotForCurrentDb(schoolId, sessionId, mastersInput, exportData.schoolName).catch(() => {
+      // Snapshot update failure is non-fatal once full backup succeeds
+    }),
+  ]);
+  await erpRpc('cloud:markSynced', {
+    lastBackupId: meta.backupId,
+    lastSyncedAt: Date.now(),
+    schoolId,
+  });
+  return meta;
+}
+
+export interface CloudLoginSyncState {
+  lastBackupId: string;
+  lastSyncedAt: number;
+  schoolId: string;
+  lastLocalMutationAt: number;
+  studentCount: number;
+  marksCount: number;
+  feeTxCount: number;
+}
+
+export async function syncLatestCloudDataAfterGoogleLogin(
+  schoolId: string,
+  onProgress?: (status: string) => void
+): Promise<{ restored: boolean; shouldPushLocal: boolean; message: string }> {
+  onProgress?.('Checking local vs saved cloud data...');
+  const [state, latest] = await Promise.all([
+    erpRpc<CloudLoginSyncState>('cloud:getSyncState'),
+    getLatestCloudBackupMeta(schoolId),
+  ]);
+
+  const isLocalEmpty =
+    state.studentCount === 0 && state.marksCount === 0 && state.feeTxCount === 0;
+
+  if (!latest) {
+    return {
+      restored: false,
+      shouldPushLocal: !isLocalEmpty,
+      message: isLocalEmpty
+        ? 'New school workspace ready.'
+        : 'Local school data ready — syncing to cloud.',
+    };
+  }
+
+  const latestCreatedAtMs =
+    typeof latest.createdAt?.toMillis === 'function' ? latest.createdAt.toMillis() : 0;
+
+  if (state.lastBackupId && state.lastBackupId === latest.backupId) {
+    const hasNewerLocal = state.lastLocalMutationAt > state.lastSyncedAt + 2000;
+    return {
+      restored: false,
+      shouldPushLocal: hasNewerLocal,
+      message: hasNewerLocal
+        ? 'Local changes pending upload to cloud.'
+        : 'Already synced with latest cloud backup.',
+    };
+  }
+
+  const latestHasData = latest.totalRows > 0 || latest.totalChunks > 0;
+  const shouldRestoreUntouchedEmpty =
+    isLocalEmpty && state.lastLocalMutationAt === 0 && latestHasData;
+  const cloudIsNewerThanLocal =
+    latestCreatedAtMs > Math.max(state.lastSyncedAt, state.lastLocalMutationAt) + 5000;
+
+  if (shouldRestoreUntouchedEmpty || cloudIsNewerThanLocal) {
+    onProgress?.(
+      `Restoring last saved school data (${latest.studentCount} students, ${latest.marksCount} marks, ${latest.feeTxCount} fees)...`
+    );
+    const downloaded = await downloadFullCloudBackup(schoolId, latest.backupId, onProgress);
+    await erpRpc('backups:importFullData', {
+      ...downloaded,
+      preserveCurrentSettings: false,
+    });
+    await erpRpc('cloud:markSynced', {
+      lastBackupId: latest.backupId,
+      lastSyncedAt: Date.now(),
+      schoolId,
+    });
+    return {
+      restored: true,
+      shouldPushLocal: false,
+      message: `Synced last saved data (${latest.studentCount} students, ${latest.marksCount} marks, ${latest.feeTxCount} fee receipts).`,
+    };
+  }
+
+  if (!isLocalEmpty && state.lastLocalMutationAt > latestCreatedAtMs) {
+    return {
+      restored: false,
+      shouldPushLocal: true,
+      message: 'Local PC has newer edits; keeping local data and uploading to cloud.',
+    };
+  }
+
+  return {
+    restored: false,
+    shouldPushLocal: false,
+    message: 'School database is ready.',
+  };
+}
+

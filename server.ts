@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { ErpGateway } from './shared/services/erpGateway.ts';
+import { resolveVerifiedCloudRole, verifyFirebaseGoogleToken } from './shared/services/googleAuthVerifier.ts';
 
 const PORT = 3000;
 const app = express();
@@ -154,6 +155,38 @@ app.post('/api/auth/login', (req, res) => {
   }
 });
 
+app.post('/api/auth/google', async (req, res) => {
+  try {
+    const { idToken, schoolId, loginPortal } = req.body || {};
+    const verified = await verifyFirebaseGoogleToken(String(idToken || ''));
+    const cloudAccess = await resolveVerifiedCloudRole(
+      String(idToken || ''),
+      verified,
+      typeof schoolId === 'string' ? schoolId : undefined
+    );
+    if (loginPortal === 'staff' && cloudAccess.role === 'Principal') {
+      res.status(403).json({
+        error: 'This Google account is authorized as Principal only. Please sign in on the Principal Login tab.',
+      });
+      return;
+    }
+    const result = gateway.auth.loginOrProvisionGoogleUser({
+      email: verified.email,
+      fullName: verified.name,
+      role: cloudAccess.role,
+    });
+    setSessionCookie(req, res, result.token);
+    res.json({
+      ...result,
+      schoolId: cloudAccess.schoolId,
+      cloudRole: cloudAccess.role,
+      isSuperAdmin: cloudAccess.isSuperAdmin,
+    });
+  } catch (err: any) {
+    res.status(401).json({ error: err?.message || 'Google authentication failed.' });
+  }
+});
+
 app.post('/api/auth/logout', (req, res) => {
   const bearerToken = extractBearerToken(req);
   const cookieToken = extractCookieToken(req);
@@ -253,12 +286,71 @@ app.get('/api/download/exe-builder', (_req, res) => {
 });
 
 async function startServer() {
+  let closeVite: (() => Promise<void>) | null = null;
+
   if (process.env.NODE_ENV !== 'production') {
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+  }
+  sheetsMap.delete(id);
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    decline() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends HTMLElement {}
+if (typeof customElements !== 'undefined' && !customElements.get('vite-error-overlay')) {
+  customElements.define('vite-error-overlay', ErrorOverlay);
+}
+`);
+    });
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+    closeVite = async () => {
+      try {
+        await vite.close();
+      } catch {
+        // ignore vite close errors during shutdown
+      }
+    };
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -267,9 +359,35 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`SGTB Platinum School ERP server running on http://0.0.0.0:${PORT}`);
   });
+
+  let retries = 0;
+  server.on('error', (err: any) => {
+    if (err?.code === 'EADDRINUSE' && retries < 10) {
+      retries += 1;
+      console.warn(`[Server] Port ${PORT} temporarily in use. Retry ${retries}/10 in 500ms...`);
+      setTimeout(() => {
+        server.listen(PORT, '0.0.0.0');
+      }, 500);
+    } else {
+      console.error('[Server] Server error:', err);
+      (closeVite ? closeVite() : Promise.resolve()).finally(() => process.exit(1));
+    }
+  });
+
+  const shutdown = () => {
+    server.close(() => {
+      (closeVite ? closeVite() : Promise.resolve()).finally(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Server] Fatal startup error:', err);
+  process.exit(1);
+});

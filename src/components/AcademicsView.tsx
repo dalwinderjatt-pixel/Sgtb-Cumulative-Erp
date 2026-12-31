@@ -23,6 +23,15 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {
+  filterExamsForClass,
+  getConsolidatedExamLabel,
+  getExamScopeLabel,
+  isBoardClass10Or12,
+  isPreboardExam,
+  pickEquivalentExamId,
+  shortExamCodeLabel,
+} from '../../shared/config/exams';
 import { erpRpc, onDataChanged } from '../services/apiClient';
 import {
   exportMultiSheetExcel,
@@ -36,6 +45,7 @@ import {
   RawExcelSheet,
 } from '../utils/excel';
 import { StackedCategoryBarChart, VerticalBarChart } from './Charts';
+import { PreboardReportCard } from './PreboardReportCard';
 import { SchoolCampusVisual, SchoolCrest } from './SchoolCrest';
 
 interface AcademicsViewProps {
@@ -45,6 +55,7 @@ interface AcademicsViewProps {
   initialStudentId?: number | null;
   initialClassId?: number | null;
   initialSectionId?: number | null;
+  navTick?: number;
   onSessionChange?: (sessionId: number) => void;
   onSubTabChange?: (subTab: string) => void;
 }
@@ -56,13 +67,14 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   initialStudentId = null,
   initialClassId = null,
   initialSectionId = null,
+  navTick = 0,
   onSessionChange,
   onSubTabChange,
 }) => {
   const [subTab, setSubTab] = useState(initialSubTab);
   useEffect(() => {
     setSubTab(initialSubTab);
-  }, [initialSubTab]);
+  }, [initialSubTab, navTick]);
 
   useEffect(() => {
     onSubTabChange?.(subTab);
@@ -81,14 +93,6 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   const [subjectId, setSubjectId] = useState<number>(0);
 
   useEffect(() => {
-    const examsList = (masters?.exams || []).filter((e: any) => e.isActive !== 0);
-    if (examsList.length >= 2 && (!exam2Id || exam2Id === examId || !examsList.some((e: any) => e.id === exam2Id))) {
-      const alt = examsList.find((e: any) => e.id !== examId);
-      if (alt) setExam2Id(alt.id);
-    }
-  }, [examId, masters?.exams]);
-
-  useEffect(() => {
     if (initialClassId) setClassId(initialClassId);
     if (initialSectionId) setSectionId(initialSectionId);
   }, [initialClassId, initialSectionId]);
@@ -97,8 +101,24 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   const [err, setErr] = useState('');
 
   const activeClasses = masters?.classes || [];
+  const selectedClassObj = activeClasses.find((c: any) => c.id === classId) || null;
+  const activeExamsAll: any[] = (masters?.exams || []).filter((e: any) => e.isActive !== 0);
+  const classExams: any[] = filterExamsForClass(activeExamsAll, selectedClassObj);
   const sections = (masters?.sections || []).filter((s: any) => s.classId === classId);
   const allocatedSubjects = (masters?.allocations || []).filter((a: any) => a.classId === classId && a.isActive);
+
+  useEffect(() => {
+    if (classExams.length === 0) return;
+    if (!classExams.some((e: any) => e.id === examId)) {
+      const eq = pickEquivalentExamId(examId, activeExamsAll, selectedClassObj);
+      if (eq) setExamId(eq);
+    }
+    if (classExams.length >= 2 && (!exam2Id || exam2Id === examId || !classExams.some((e: any) => e.id === exam2Id))) {
+      const remaining = classExams.filter((e: any) => e.id !== examId);
+      const eq2 = remaining.length > 0 ? pickEquivalentExamId(exam2Id, remaining, selectedClassObj) : 0;
+      if (eq2) setExam2Id(eq2);
+    }
+  }, [classId, examId, masters?.exams]);
 
   useEffect(() => {
     if (activeClasses.length > 0 && !activeClasses.some((c: any) => c.id === classId)) {
@@ -137,8 +157,12 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
     isCustomRule: false,
     isApplicable: true,
   });
-  const [draftMarks, setDraftMarks] = useState<Record<number, { marksObtained: string; resultCode: string; remarks: string }>>({});
-  const [draftMarks2, setDraftMarks2] = useState<Record<number, { marksObtained: string; resultCode: string; remarks: string }>>({});
+  const [draftMarks, setDraftMarks] = useState<
+    Record<number, { marksObtained: string; theoryMarks?: string; practicalMarks?: string; resultCode: string; remarks: string }>
+  >({});
+  const [draftMarks2, setDraftMarks2] = useState<
+    Record<number, { marksObtained: string; theoryMarks?: string; practicalMarks?: string; resultCode: string; remarks: string }>
+  >({});
   const [savingMarks, setSavingMarks] = useState(false);
   const [allowNegative, setAllowNegative] = useState(false);
   const [showUnoptedStudents, setShowUnoptedStudents] = useState(false);
@@ -410,10 +434,12 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   };
 
   const buildDraftMapFromRows = (rows: any[]) => {
-    const map: Record<number, { marksObtained: string; resultCode: string; remarks: string }> = {};
+    const map: Record<number, { marksObtained: string; theoryMarks?: string; practicalMarks?: string; resultCode: string; remarks: string }> = {};
     for (const r of rows || []) {
       map[r.studentId] = {
         marksObtained: r.marksObtained === null || r.marksObtained === undefined ? '' : String(r.marksObtained),
+        theoryMarks: r.theoryMarks === null || r.theoryMarks === undefined ? '' : String(r.theoryMarks),
+        practicalMarks: r.practicalMarks === null || r.practicalMarks === undefined ? '' : String(r.practicalMarks),
         resultCode: r.resultCode || 'NUMERIC',
         remarks: r.remarks || '',
       };
@@ -453,19 +479,48 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
     setErr('');
     setSavingMarks(true);
     try {
-      const buildEntries = (rows: any[], draftMap: Record<number, { marksObtained: string; resultCode: string; remarks: string }>) =>
-        (rows || [])
+      const buildEntries = (
+        sheet: any,
+        rows: any[],
+        draftMap: Record<number, { marksObtained: string; theoryMarks?: string; practicalMarks?: string; resultCode: string; remarks: string }>
+      ) => {
+        const isPbSheet = Boolean(sheet?.isPreboard);
+        return (rows || [])
           .filter((r: any) => r.isOpted !== false)
           .map((r: any) => {
-            const d = draftMap[r.studentId] || { marksObtained: '', resultCode: 'NUMERIC', remarks: '' };
-            const trimmed = d.marksObtained.trim();
+            const d = draftMap[r.studentId] || {
+              marksObtained: '',
+              theoryMarks: '',
+              practicalMarks: '',
+              resultCode: 'NUMERIC',
+              remarks: '',
+            };
+            const isNum = d.resultCode === 'NUMERIC';
+            if (isPbSheet) {
+              const tTrim = String(d.theoryMarks ?? '').trim();
+              const pTrim = String(d.practicalMarks ?? '').trim();
+              const tVal = isNum && tTrim !== '' ? Number(tTrim) : null;
+              const pVal = isNum && pTrim !== '' ? Number(pTrim) : null;
+              const totalVal = isNum && (tVal !== null || pVal !== null) ? (tVal ?? 0) + (pVal ?? 0) : null;
+              const fallbackTrim = String(d.marksObtained ?? '').trim();
+              return {
+                studentId: r.studentId,
+                marksObtained: isNum ? (totalVal !== null ? totalVal : fallbackTrim !== '' ? Number(fallbackTrim) : null) : null,
+                theoryMarks: tVal,
+                practicalMarks: pVal,
+                resultCode: d.resultCode,
+                remarks: d.remarks,
+              };
+            }
+            const trimmed = String(d.marksObtained ?? '').trim();
             return {
               studentId: r.studentId,
-              marksObtained: d.resultCode === 'NUMERIC' && trimmed !== '' ? Number(trimmed) : null,
+              marksObtained: isNum && trimmed !== '' ? Number(trimmed) : null,
               resultCode: d.resultCode,
               remarks: d.remarks,
             };
           });
+      };
 
       const isTwoMode = marksEntryMode === 'TWO_EXAMS' && exam2Id && exam2Id !== examId;
       const e1Locked = Boolean(marksSheet.exam?.isLocked);
@@ -480,7 +535,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
           subjectId,
           maxMarks: marksSheet.defaultMaxMarks,
           allowNegative,
-          entries: buildEntries(marksSheet.rows, draftMarks),
+          entries: buildEntries(marksSheet, marksSheet.rows, draftMarks),
         });
         setMsg('Marks saved with audit log.');
       } else {
@@ -494,7 +549,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
             subjectId,
             maxMarks: marksSheet.defaultMaxMarks,
             allowNegative,
-            entries: buildEntries(marksSheet.rows, draftMarks),
+            entries: buildEntries(marksSheet, marksSheet.rows, draftMarks),
           });
           savedNames.push(marksSheet.exam?.name || 'Exam 1');
         }
@@ -507,7 +562,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
             subjectId,
             maxMarks: marksSheet2.defaultMaxMarks,
             allowNegative,
-            entries: buildEntries(marksSheet2.rows, draftMarks2),
+            entries: buildEntries(marksSheet2, marksSheet2.rows, draftMarks2),
           });
           savedNames.push(marksSheet2.exam?.name || 'Exam 2');
         }
@@ -854,7 +909,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   };
 
   const handleDownloadAllExamsTemplate = async () => {
-    const examList = masters?.exams || [];
+    const examList = classExams;
     if (!classId || !sectionId || allocatedSubjects.length === 0 || examList.length === 0) return;
     setAllSubBusy(true);
     setErr('');
@@ -1262,7 +1317,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   };
 
   const handleAllSubjectsImportFile = async (file?: File) => {
-    const examList = masters?.exams || [];
+    const examList = classExams.length > 0 ? classExams : masters?.exams || [];
     if (!file || !classId || !sectionId || allocatedSubjects.length === 0 || examList.length === 0) return;
     setAllSubBusy(true);
     setErr('');
@@ -1551,7 +1606,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
       return;
     }
 
-    const examList = masters?.exams || [];
+    const examList = classExams.length > 0 ? classExams : masters?.exams || [];
     const maxCols = matrix.reduce((m, r) => Math.max(m, r.length), 0);
 
     // Case A & B: Multi-column table with headers (either 2-row Subject×Exam matrix OR 1-row Subject table)
@@ -1741,6 +1796,12 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   // ---- REPORT CARD STATE ----
   const [rcExamMode, setRcExamMode] = useState<'SINGLE' | 'HALF_YEARLY_CONSOLIDATED' | 'ANNUAL_CONSOLIDATED'>('HALF_YEARLY_CONSOLIDATED');
   const [rcSingleExamId, setRcSingleExamId] = useState<number>(examId);
+  useEffect(() => {
+    if (classExams.length > 0 && !classExams.some((e: any) => e.id === rcSingleExamId)) {
+      const eq = pickEquivalentExamId(rcSingleExamId, activeExamsAll, selectedClassObj);
+      if (eq) setRcSingleExamId(eq);
+    }
+  }, [classId, masters?.exams]);
   const [rcData, setRcData] = useState<any>(null);
   const [rcStudentId, setRcStudentId] = useState<number>(initialStudentId || 0);
   const [rcPrintScope, setRcPrintScope] = useState<'single' | 'class'>('single');
@@ -1879,12 +1940,40 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
   const sectionLabelForRc = sections.find((s: any) => s.id === sectionId)?.name || '';
 
   // ---- CUMULATIVE MARKSHEET STATE ----
-  const [cumSelectedKeys, setCumSelectedKeys] = useState<string[]>(['ANNUAL_CONSOLIDATED']);
+  const getBoardCumDefaultKeys = (examsList: any[]) => {
+    const pbKeys = examsList.filter((ex: any) => isPreboardExam(ex)).map((ex: any) => `EXAM_${ex.id}`);
+    return ['HALF_YEARLY_CONSOLIDATED', ...pbKeys];
+  };
+  const [cumSelectedKeys, setCumSelectedKeys] = useState<string[]>(() =>
+    isBoardClass10Or12(selectedClassObj) ? getBoardCumDefaultKeys(classExams) : ['ANNUAL_CONSOLIDATED']
+  );
   const [cumShowCustomLayout, setCumShowCustomLayout] = useState(false);
   const [cumIncludeGradeDist, setCumIncludeGradeDist] = useState(true);
   const [cumIncludeSubjectAvg, setCumIncludeSubjectAvg] = useState(true);
   const [cumData, setCumData] = useState<any>(null);
   const [cumLoading, setCumLoading] = useState(false);
+
+  useEffect(() => {
+    const isBoard = isBoardClass10Or12(selectedClassObj);
+    if (isBoard) {
+      const boardKeys = getBoardCumDefaultKeys(classExams);
+      const hasInvalidBoardKey =
+        cumSelectedKeys.includes('ANNUAL_CONSOLIDATED') ||
+        cumSelectedKeys.some((k) => k.startsWith('EXAM_') && !classExams.some((ex: any) => `EXAM_${ex.id}` === k));
+      if (hasInvalidBoardKey) {
+        setCumSelectedKeys(boardKeys);
+        setCumShowCustomLayout(false);
+      }
+    } else {
+      const hasInvalidRegularKey = cumSelectedKeys.some(
+        (k) => k.startsWith('EXAM_') && !classExams.some((ex: any) => `EXAM_${ex.id}` === k)
+      );
+      if (hasInvalidRegularKey) {
+        setCumSelectedKeys(['ANNUAL_CONSOLIDATED']);
+        setCumShowCustomLayout(false);
+      }
+    }
+  }, [classId, masters?.exams]);
 
   const loadCumulative = async () => {
     if (!classId) return;
@@ -1967,11 +2056,17 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
 
   useEffect(() => {
     if (sections && sections.length > 0) {
-      if (!slipSectionId || !sections.some((s: any) => s.id === slipSectionId)) {
+      if (slipSectionId !== 0 && !sections.some((s: any) => s.id === slipSectionId)) {
         setSlipSectionId(sections[0].id);
       }
     }
   }, [classId, sections, slipSectionId]);
+
+  useEffect(() => {
+    if (slipSubjectId && !allocatedSubjects.some((a: any) => a.subjectId === slipSubjectId)) {
+      setSlipSubjectId(0);
+    }
+  }, [classId, allocatedSubjects, slipSubjectId]);
 
   // ---- STUDENT PROGRESS CARD STATE ----
   const [progressStudentId, setProgressStudentId] = useState<number>(initialStudentId || 1);
@@ -2080,7 +2175,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
 
       {/* 1. MARKS ENTRY */}
       {subTab === 'marks' && (() => {
-        const activeExamsList = (masters?.exams || []).filter((ex: any) => ex.isActive !== 0);
+        const activeExamsList = classExams;
         const isTwoMode = marksEntryMode === 'TWO_EXAMS' && activeExamsList.length >= 2 && exam2Id && exam2Id !== examId;
         const e1Name = marksSheet.exam?.name || activeExamsList.find((e: any) => e.id === examId)?.name || 'Exam 1';
         const e2Name = marksSheet2.exam?.name || activeExamsList.find((e: any) => e.id === exam2Id)?.name || 'Exam 2';
@@ -2118,7 +2213,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     onClick={() => {
                       if (exam2Id === examId) {
                         const alt = activeExamsList.find((e: any) => e.id !== examId);
-                        if (alt) setExam2Id(alt.id);
+                        if (alt?.id) setExam2Id(alt.id);
                       }
                       setMarksEntryMode('TWO_EXAMS');
                     }}
@@ -2140,12 +2235,12 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     setExamId(nextE1);
                     if (nextE1 === exam2Id) {
                       const alt = activeExamsList.find((ex: any) => ex.id !== nextE1);
-                      if (alt) setExam2Id(alt.id);
+                      if (alt?.id) setExam2Id(alt.id);
                     }
                   }}
                   className="px-2.5 py-1.5 border border-slate-300 rounded-lg"
                 >
-                  {(masters?.exams || []).map((ex: any) => (
+                  {activeExamsList.map((ex: any) => (
                     <option key={ex.id} value={ex.id}>
                       {ex.name} ({ex.weightage}%) {ex.isLocked ? '[Locked]' : ''}
                     </option>
@@ -2426,11 +2521,15 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2">
                   {isTwoMode ? (
                     <span className="font-bold text-[#0B1F3A]">
-                      2-Exam Marks Entry · {e1Name} (Max {marksSheet.defaultMaxMarks}) + {e2Name} (Max {marksSheet2.defaultMaxMarks}) · Combined Max {Number(marksSheet.defaultMaxMarks || 0) + Number(marksSheet2.defaultMaxMarks || 0)}
+                      2-Exam Marks Entry · {e1Name} (Max {marksSheet.defaultMaxMarks}{marksSheet.isPreboard ? `: ${marksSheet.theoryMaxMarks ?? 80} Th + ${marksSheet.practicalMaxMarks ?? 20} Pr` : ''}) + {e2Name} (Max {marksSheet2.defaultMaxMarks}{marksSheet2.isPreboard ? `: ${marksSheet2.theoryMaxMarks ?? 80} Th + ${marksSheet2.practicalMaxMarks ?? 20} Pr` : ''}) · Combined Max {Number(marksSheet.defaultMaxMarks || 0) + Number(marksSheet2.defaultMaxMarks || 0)}
                     </span>
                   ) : (
                     <span className="font-bold text-[#0B1F3A]">
-                      Marks Entry Sheet · Max Marks: {marksSheet.defaultMaxMarks} · Pass Marks: {marksSheet.defaultPassingMarks ?? Math.max(1, Math.round((marksSheet.defaultMaxMarks || 100) * 0.33))}
+                      Marks Entry Sheet · Max Marks: {marksSheet.defaultMaxMarks}
+                      {marksSheet.isPreboard
+                        ? ` (Theory ${marksSheet.theoryMaxMarks ?? 80} + Practical/IA ${marksSheet.practicalMaxMarks ?? 20})`
+                        : ''}{' '}
+                      · Pass Marks: {marksSheet.defaultPassingMarks ?? Math.max(1, Math.round((marksSheet.defaultMaxMarks || 100) * 0.33))}
                     </span>
                   )}
                   {(marksSheet.isCustomRule || (isTwoMode && marksSheet2.isCustomRule)) && (
@@ -2457,6 +2556,22 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                 <span className="text-slate-500">Leave blank if unmarked (blank ≠ 0). Use AB / EX / NA codes · Press Enter to move down.</span>
               </div>
               <div className="overflow-x-auto">
+                {(() => {
+                  const isPb1 = Boolean(marksSheet.isPreboard);
+                  const isPb2 = Boolean(marksSheet2.isPreboard);
+                  const tMax1 = Number(marksSheet.theoryMaxMarks ?? 80);
+                  const pMax1 = Number(marksSheet.practicalMaxMarks ?? 20);
+                  const tMax2 = Number(marksSheet2.theoryMaxMarks ?? 80);
+                  const pMax2 = Number(marksSheet2.practicalMaxMarks ?? 20);
+                  const focusPbCell = (col: string, nextIdx: number) => {
+                    const el = document.querySelector<HTMLInputElement>(`input[data-marks-col="${col}"][data-marks-row="${nextIdx}"]`);
+                    if (el && !el.disabled) {
+                      el.focus();
+                      el.select();
+                    }
+                  };
+
+                  return (
                 <table className="w-full text-xs">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
                     {isTwoMode ? (
@@ -2465,10 +2580,10 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                           <th rowSpan={2} className="py-2 px-3 text-right border-r border-slate-200">Roll</th>
                           <th rowSpan={2} className="py-2 px-3 text-left border-r border-slate-200">Student Name</th>
                           <th rowSpan={2} className="py-2 px-3 text-left border-r border-slate-200">Father Name</th>
-                          <th colSpan={3} className="py-1.5 px-3 text-center bg-slate-100/90 text-[#0B1F3A] font-bold border-r border-slate-200">
+                          <th colSpan={isPb1 ? 5 : 3} className="py-1.5 px-3 text-center bg-slate-100/90 text-[#0B1F3A] font-bold border-r border-slate-200">
                             {e1Name} (Max {marksSheet.defaultMaxMarks}){e1Locked ? ' 🔒' : ''}
                           </th>
-                          <th colSpan={3} className="py-1.5 px-3 text-center bg-indigo-50/80 text-indigo-900 font-bold border-r border-slate-200">
+                          <th colSpan={isPb2 ? 5 : 3} className="py-1.5 px-3 text-center bg-indigo-50/80 text-indigo-900 font-bold border-r border-slate-200">
                             {e2Name} (Max {marksSheet2.defaultMaxMarks}){e2Locked ? ' 🔒' : ''}
                           </th>
                           <th rowSpan={2} className="py-2 px-3 text-center bg-emerald-50/60 text-emerald-900 font-bold">
@@ -2477,13 +2592,41 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                         </tr>
                         <tr className="border-t border-slate-200">
                           <th className="py-1.5 px-2 text-left bg-slate-100/50">Code</th>
-                          <th className="py-1.5 px-2 text-right bg-slate-100/50">Marks</th>
+                          {isPb1 ? (
+                            <>
+                              <th className="py-1.5 px-2 text-right bg-slate-100/50">Th /{tMax1}</th>
+                              <th className="py-1.5 px-2 text-right bg-slate-100/50">Pr /{pMax1}</th>
+                              <th className="py-1.5 px-2 text-right bg-slate-100/50">Tot</th>
+                            </>
+                          ) : (
+                            <th className="py-1.5 px-2 text-right bg-slate-100/50">Marks</th>
+                          )}
                           <th className="py-1.5 px-2 text-center bg-slate-100/50 border-r border-slate-200">Result</th>
                           <th className="py-1.5 px-2 text-left bg-indigo-50/50">Code</th>
-                          <th className="py-1.5 px-2 text-right bg-indigo-50/50">Marks</th>
+                          {isPb2 ? (
+                            <>
+                              <th className="py-1.5 px-2 text-right bg-indigo-50/50">Th /{tMax2}</th>
+                              <th className="py-1.5 px-2 text-right bg-indigo-50/50">Pr /{pMax2}</th>
+                              <th className="py-1.5 px-2 text-right bg-indigo-50/50">Tot</th>
+                            </>
+                          ) : (
+                            <th className="py-1.5 px-2 text-right bg-indigo-50/50">Marks</th>
+                          )}
                           <th className="py-1.5 px-2 text-center bg-indigo-50/50 border-r border-slate-200">Result</th>
                         </tr>
                       </>
+                    ) : isPb1 ? (
+                      <tr>
+                        <th className="py-2 px-3 text-right">Roll</th>
+                        <th className="py-2 px-3 text-left">Student Name</th>
+                        <th className="py-2 px-3 text-left">Father Name</th>
+                        <th className="py-2 px-2 text-left">Code</th>
+                        <th className="py-2 px-2 text-right">Theory /{tMax1}</th>
+                        <th className="py-2 px-2 text-right">Pr/IA /{pMax1}</th>
+                        <th className="py-2 px-2 text-right">Total /{Number(marksSheet.defaultMaxMarks || 100)}</th>
+                        <th className="py-2 px-3 text-center">Grade</th>
+                        <th className="py-2 px-3 text-center">Result</th>
+                      </tr>
                     ) : (
                       <tr>
                         <th className="py-2 px-3 text-right">Roll</th>
@@ -2500,19 +2643,66 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                   <tbody className="divide-y divide-slate-100">
                     {visibleRows1.map((r: any, rowIdx: number) => {
                       const isUnopted = r.isOpted === false;
-                      const d = draftMarks[r.studentId] || { marksObtained: '', resultCode: 'NUMERIC', remarks: '' };
+                      const d = draftMarks[r.studentId] || {
+                        marksObtained: '',
+                        theoryMarks: '',
+                        practicalMarks: '',
+                        resultCode: 'NUMERIC',
+                        remarks: '',
+                      };
                       const isNum = d.resultCode === 'NUMERIC';
-                      const numVal = isNum && d.marksObtained.trim() !== '' ? Number(d.marksObtained) : null;
+                      const tStr1 = String(d.theoryMarks ?? '').trim();
+                      const pStr1 = String(d.practicalMarks ?? '').trim();
+                      const tVal1 = isNum && tStr1 !== '' ? Number(tStr1) : null;
+                      const pVal1 = isNum && pStr1 !== '' ? Number(pStr1) : null;
+                      const pbSum1 = tVal1 !== null || pVal1 !== null ? (tVal1 ?? 0) + (pVal1 ?? 0) : null;
+                      const numVal = isPb1
+                        ? pbSum1 !== null
+                          ? pbSum1
+                          : isNum && d.marksObtained.trim() !== ''
+                          ? Number(d.marksObtained)
+                          : null
+                        : isNum && d.marksObtained.trim() !== ''
+                        ? Number(d.marksObtained)
+                        : null;
                       const effectiveMax = Number(marksSheet.defaultMaxMarks || r.maxMarks);
-                      const invalid = !isUnopted && isNum && numVal !== null && (numVal > effectiveMax || (!allowNegative && numVal < 0));
+                      const invalidT1 = !isUnopted && isPb1 && isNum && tVal1 !== null && (tVal1 > tMax1 || (!allowNegative && tVal1 < 0));
+                      const invalidP1 = !isUnopted && isPb1 && isNum && pVal1 !== null && (pVal1 > pMax1 || (!allowNegative && pVal1 < 0));
+                      const invalid =
+                        invalidT1 ||
+                        invalidP1 ||
+                        (!isUnopted && !isPb1 && isNum && numVal !== null && (numVal > effectiveMax || (!allowNegative && numVal < 0)));
 
                       const r2 = sheet2ByStudent.get(r.studentId);
-                      const d2 = draftMarks2[r.studentId] || { marksObtained: '', resultCode: 'NUMERIC', remarks: '' };
+                      const d2 = draftMarks2[r.studentId] || {
+                        marksObtained: '',
+                        theoryMarks: '',
+                        practicalMarks: '',
+                        resultCode: 'NUMERIC',
+                        remarks: '',
+                      };
                       const isNum2 = d2.resultCode === 'NUMERIC';
-                      const numVal2 = isNum2 && d2.marksObtained.trim() !== '' ? Number(d2.marksObtained) : null;
+                      const tStr2 = String(d2.theoryMarks ?? '').trim();
+                      const pStr2 = String(d2.practicalMarks ?? '').trim();
+                      const tVal2 = isNum2 && tStr2 !== '' ? Number(tStr2) : null;
+                      const pVal2 = isNum2 && pStr2 !== '' ? Number(pStr2) : null;
+                      const pbSum2 = tVal2 !== null || pVal2 !== null ? (tVal2 ?? 0) + (pVal2 ?? 0) : null;
+                      const numVal2 = isPb2
+                        ? pbSum2 !== null
+                          ? pbSum2
+                          : isNum2 && d2.marksObtained.trim() !== ''
+                          ? Number(d2.marksObtained)
+                          : null
+                        : isNum2 && d2.marksObtained.trim() !== ''
+                        ? Number(d2.marksObtained)
+                        : null;
                       const effectiveMax2 = Number(marksSheet2.defaultMaxMarks || r2?.maxMarks || 0);
+                      const invalidT2 = isTwoMode && !isUnopted && isPb2 && isNum2 && tVal2 !== null && (tVal2 > tMax2 || (!allowNegative && tVal2 < 0));
+                      const invalidP2 = isTwoMode && !isUnopted && isPb2 && isNum2 && pVal2 !== null && (pVal2 > pMax2 || (!allowNegative && pVal2 < 0));
                       const invalid2 =
-                        isTwoMode && !isUnopted && isNum2 && numVal2 !== null && (numVal2 > effectiveMax2 || (!allowNegative && numVal2 < 0));
+                        invalidT2 ||
+                        invalidP2 ||
+                        (isTwoMode && !isUnopted && !isPb2 && isNum2 && numVal2 !== null && (numVal2 > effectiveMax2 || (!allowNegative && numVal2 < 0)));
 
                       const combinedMarks =
                         numVal !== null || numVal2 !== null ? (numVal ?? 0) + (numVal2 ?? 0) : null;
@@ -2538,7 +2728,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                             )}
                           </td>
                           <td className="py-2 px-3 text-slate-600">{r.fatherName}</td>
-                          {!isTwoMode && (
+                          {!isTwoMode && !isPb1 && (
                             <td className="py-2 px-3 text-right font-mono tabular-nums">
                               {isUnopted ? '—' : effectiveMax}
                               {!isUnopted && r.maxMarks !== effectiveMax && (
@@ -2555,7 +2745,13 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                               onChange={(e) =>
                                 setDraftMarks({
                                   ...draftMarks,
-                                  [r.studentId]: { ...d, resultCode: e.target.value, marksObtained: e.target.value === 'NUMERIC' ? d.marksObtained : '' },
+                                  [r.studentId]: {
+                                    ...d,
+                                    resultCode: e.target.value,
+                                    marksObtained: e.target.value === 'NUMERIC' ? d.marksObtained : '',
+                                    theoryMarks: e.target.value === 'NUMERIC' ? d.theoryMarks : '',
+                                    practicalMarks: e.target.value === 'NUMERIC' ? d.practicalMarks : '',
+                                  },
                                 })
                               }
                               className="px-2 py-1 border border-slate-300 rounded text-xs disabled:bg-slate-100"
@@ -2566,33 +2762,105 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                               <option value="NA">NA</option>
                             </select>
                           </td>
-                          <td className="py-2 px-2">
-                            <input
-                              type="number"
-                              step="0.5"
-                              data-marks-col={1}
-                              data-marks-row={rowIdx}
-                              disabled={isUnopted || !isNum || e1Locked}
-                              value={!isUnopted && isNum ? d.marksObtained : ''}
-                              placeholder={isUnopted ? 'N/O' : isNum ? 'Blank' : d.resultCode}
-                              onChange={(e) =>
-                                setDraftMarks({
-                                  ...draftMarks,
-                                  [r.studentId]: { ...d, marksObtained: e.target.value },
-                                })
-                              }
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  e.preventDefault();
-                                  focusNextMarksRow(1, rowIdx + 1);
+                          {isPb1 ? (
+                            <>
+                              <td className="py-2 px-1.5">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  data-marks-col="1t"
+                                  data-marks-row={rowIdx}
+                                  disabled={isUnopted || !isNum || e1Locked}
+                                  value={!isUnopted && isNum ? d.theoryMarks ?? '' : ''}
+                                  placeholder={isUnopted ? 'N/O' : isNum ? `/${tMax1}` : d.resultCode}
+                                  onChange={(e) => {
+                                    const tv = e.target.value;
+                                    const pv = String(d.practicalMarks ?? '').trim();
+                                    const sumStr =
+                                      tv.trim() !== '' || pv !== ''
+                                        ? String((tv.trim() !== '' ? Number(tv) : 0) + (pv !== '' ? Number(pv) : 0))
+                                        : '';
+                                    setDraftMarks({
+                                      ...draftMarks,
+                                      [r.studentId]: { ...d, theoryMarks: tv, marksObtained: sumStr },
+                                    });
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      focusPbCell('1t', rowIdx + 1);
+                                    }
+                                  }}
+                                  className={`w-16 px-1.5 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 ${
+                                    invalidT1 ? 'border-red-500 bg-white' : 'border-slate-300'
+                                  }`}
+                                />
+                              </td>
+                              <td className="py-2 px-1.5">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  data-marks-col="1p"
+                                  data-marks-row={rowIdx}
+                                  disabled={isUnopted || !isNum || e1Locked}
+                                  value={!isUnopted && isNum ? d.practicalMarks ?? '' : ''}
+                                  placeholder={isUnopted ? 'N/O' : isNum ? `/${pMax1}` : d.resultCode}
+                                  onChange={(e) => {
+                                    const pv = e.target.value;
+                                    const tv = String(d.theoryMarks ?? '').trim();
+                                    const sumStr =
+                                      tv !== '' || pv.trim() !== ''
+                                        ? String((tv !== '' ? Number(tv) : 0) + (pv.trim() !== '' ? Number(pv) : 0))
+                                        : '';
+                                    setDraftMarks({
+                                      ...draftMarks,
+                                      [r.studentId]: { ...d, practicalMarks: pv, marksObtained: sumStr },
+                                    });
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      focusPbCell('1p', rowIdx + 1);
+                                    }
+                                  }}
+                                  className={`w-16 px-1.5 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 ${
+                                    invalidP1 ? 'border-red-500 bg-white' : 'border-slate-300'
+                                  }`}
+                                />
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums font-bold text-[#0B1F3A]">
+                                {isUnopted ? '—' : isNum ? (numVal !== null ? numVal : '—') : d.resultCode}
+                              </td>
+                            </>
+                          ) : (
+                            <td className="py-2 px-2">
+                              <input
+                                type="number"
+                                step="0.5"
+                                data-marks-col={1}
+                                data-marks-row={rowIdx}
+                                disabled={isUnopted || !isNum || e1Locked}
+                                value={!isUnopted && isNum ? d.marksObtained : ''}
+                                placeholder={isUnopted ? 'N/O' : isNum ? 'Blank' : d.resultCode}
+                                onChange={(e) =>
+                                  setDraftMarks({
+                                    ...draftMarks,
+                                    [r.studentId]: { ...d, marksObtained: e.target.value },
+                                  })
                                 }
-                              }}
-                              onPaste={(e) => handleCellPaste(e, r.studentId, r.rollNo, 1)}
-                              className={`w-20 px-2 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 ${
-                                invalid ? 'border-red-500 bg-white' : 'border-slate-300'
-                              }`}
-                            />
-                          </td>
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    focusNextMarksRow(1, rowIdx + 1);
+                                  }
+                                }}
+                                onPaste={(e) => handleCellPaste(e, r.studentId, r.rollNo, 1)}
+                                className={`w-20 px-2 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 ${
+                                  invalid ? 'border-red-500 bg-white' : 'border-slate-300'
+                                }`}
+                              />
+                            </td>
+                          )}
                           {!isTwoMode && <td className="py-2 px-3 text-center font-semibold">{r.grade || '—'}</td>}
                           <td className={`py-2 px-2 text-center font-semibold ${isTwoMode ? 'border-r border-slate-200' : ''} ${isUnopted ? 'text-slate-500' : r.result === 'FAIL' || r.result === 'Absent' ? 'text-red-700' : 'text-emerald-700'}`}>
                             {r.result}
@@ -2607,7 +2875,13 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                                   onChange={(e) =>
                                     setDraftMarks2({
                                       ...draftMarks2,
-                                      [r.studentId]: { ...d2, resultCode: e.target.value, marksObtained: e.target.value === 'NUMERIC' ? d2.marksObtained : '' },
+                                      [r.studentId]: {
+                                        ...d2,
+                                        resultCode: e.target.value,
+                                        marksObtained: e.target.value === 'NUMERIC' ? d2.marksObtained : '',
+                                        theoryMarks: e.target.value === 'NUMERIC' ? d2.theoryMarks : '',
+                                        practicalMarks: e.target.value === 'NUMERIC' ? d2.practicalMarks : '',
+                                      },
                                     })
                                   }
                                   className="px-2 py-1 border border-indigo-200 rounded text-xs disabled:bg-slate-100 bg-white"
@@ -2618,33 +2892,105 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                                   <option value="NA">NA</option>
                                 </select>
                               </td>
-                              <td className="py-2 px-2 bg-indigo-50/20">
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  data-marks-col={2}
-                                  data-marks-row={rowIdx}
-                                  disabled={isUnopted || !isNum2 || e2Locked}
-                                  value={!isUnopted && isNum2 ? d2.marksObtained : ''}
-                                  placeholder={isUnopted ? 'N/O' : isNum2 ? 'Blank' : d2.resultCode}
-                                  onChange={(e) =>
-                                    setDraftMarks2({
-                                      ...draftMarks2,
-                                      [r.studentId]: { ...d2, marksObtained: e.target.value },
-                                    })
-                                  }
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                      e.preventDefault();
-                                      focusNextMarksRow(2, rowIdx + 1);
+                              {isPb2 ? (
+                                <>
+                                  <td className="py-2 px-1.5 bg-indigo-50/20">
+                                    <input
+                                      type="number"
+                                      step="0.5"
+                                      data-marks-col="2t"
+                                      data-marks-row={rowIdx}
+                                      disabled={isUnopted || !isNum2 || e2Locked}
+                                      value={!isUnopted && isNum2 ? d2.theoryMarks ?? '' : ''}
+                                      placeholder={isUnopted ? 'N/O' : isNum2 ? `/${tMax2}` : d2.resultCode}
+                                      onChange={(e) => {
+                                        const tv = e.target.value;
+                                        const pv = String(d2.practicalMarks ?? '').trim();
+                                        const sumStr =
+                                          tv.trim() !== '' || pv !== ''
+                                            ? String((tv.trim() !== '' ? Number(tv) : 0) + (pv !== '' ? Number(pv) : 0))
+                                            : '';
+                                        setDraftMarks2({
+                                          ...draftMarks2,
+                                          [r.studentId]: { ...d2, theoryMarks: tv, marksObtained: sumStr },
+                                        });
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          focusPbCell('2t', rowIdx + 1);
+                                        }
+                                      }}
+                                      className={`w-16 px-1.5 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 bg-white ${
+                                        invalidT2 ? 'border-red-500' : 'border-indigo-200'
+                                      }`}
+                                    />
+                                  </td>
+                                  <td className="py-2 px-1.5 bg-indigo-50/20">
+                                    <input
+                                      type="number"
+                                      step="0.5"
+                                      data-marks-col="2p"
+                                      data-marks-row={rowIdx}
+                                      disabled={isUnopted || !isNum2 || e2Locked}
+                                      value={!isUnopted && isNum2 ? d2.practicalMarks ?? '' : ''}
+                                      placeholder={isUnopted ? 'N/O' : isNum2 ? `/${pMax2}` : d2.resultCode}
+                                      onChange={(e) => {
+                                        const pv = e.target.value;
+                                        const tv = String(d2.theoryMarks ?? '').trim();
+                                        const sumStr =
+                                          tv !== '' || pv.trim() !== ''
+                                            ? String((tv !== '' ? Number(tv) : 0) + (pv.trim() !== '' ? Number(pv) : 0))
+                                            : '';
+                                        setDraftMarks2({
+                                          ...draftMarks2,
+                                          [r.studentId]: { ...d2, practicalMarks: pv, marksObtained: sumStr },
+                                        });
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          focusPbCell('2p', rowIdx + 1);
+                                        }
+                                      }}
+                                      className={`w-16 px-1.5 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 bg-white ${
+                                        invalidP2 ? 'border-red-500' : 'border-indigo-200'
+                                      }`}
+                                    />
+                                  </td>
+                                  <td className="py-2 px-2 text-right font-mono tabular-nums font-bold text-indigo-950 bg-indigo-50/20">
+                                    {isUnopted ? '—' : isNum2 ? (numVal2 !== null ? numVal2 : '—') : d2.resultCode}
+                                  </td>
+                                </>
+                              ) : (
+                                <td className="py-2 px-2 bg-indigo-50/20">
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    data-marks-col={2}
+                                    data-marks-row={rowIdx}
+                                    disabled={isUnopted || !isNum2 || e2Locked}
+                                    value={!isUnopted && isNum2 ? d2.marksObtained : ''}
+                                    placeholder={isUnopted ? 'N/O' : isNum2 ? 'Blank' : d2.resultCode}
+                                    onChange={(e) =>
+                                      setDraftMarks2({
+                                        ...draftMarks2,
+                                        [r.studentId]: { ...d2, marksObtained: e.target.value },
+                                      })
                                     }
-                                  }}
-                                  onPaste={(e) => handleCellPaste(e, r.studentId, r.rollNo, 2)}
-                                  className={`w-20 px-2 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 bg-white ${
-                                    invalid2 ? 'border-red-500' : 'border-indigo-200'
-                                  }`}
-                                />
-                              </td>
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        focusNextMarksRow(2, rowIdx + 1);
+                                      }
+                                    }}
+                                    onPaste={(e) => handleCellPaste(e, r.studentId, r.rollNo, 2)}
+                                    className={`w-20 px-2 py-1 border rounded font-mono tabular-nums text-right disabled:bg-slate-100 bg-white ${
+                                      invalid2 ? 'border-red-500' : 'border-indigo-200'
+                                    }`}
+                                  />
+                                </td>
+                              )}
                               <td className={`py-2 px-2 text-center font-semibold bg-indigo-50/20 border-r border-slate-200 ${isUnopted ? 'text-slate-500' : r2?.result === 'FAIL' || r2?.result === 'Absent' ? 'text-red-700' : 'text-emerald-700'}`}>
                                 {r2?.result || 'Pending'}
                               </td>
@@ -2658,6 +3004,8 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     })}
                   </tbody>
                 </table>
+                  );
+                })()}
               </div>
             </div>
 
@@ -3563,16 +3911,16 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
               <div>
                 <label className="block font-semibold text-slate-600 mb-1">Report Type</label>
                 <select value={rcExamMode} onChange={(e) => setRcExamMode(e.target.value as any)} className="px-2.5 py-1.5 border border-slate-300 rounded-lg">
-                  <option value="HALF_YEARLY_CONSOLIDATED">Half-Yearly Consolidated (UT-I + Half Yearly)</option>
-                  <option value="ANNUAL_CONSOLIDATED">Annual Consolidated (UT-I + HY + UT-II + Annual)</option>
+                  <option value="HALF_YEARLY_CONSOLIDATED">{getConsolidatedExamLabel('HALF_YEARLY_CONSOLIDATED', selectedClassObj)}</option>
+                  <option value="ANNUAL_CONSOLIDATED">{getConsolidatedExamLabel('ANNUAL_CONSOLIDATED', selectedClassObj)}</option>
                   <option value="SINGLE">Single Examination</option>
                 </select>
               </div>
               {rcExamMode === 'SINGLE' && (
                 <div>
                   <label className="block font-semibold text-slate-600 mb-1">Select Exam</label>
-                  <select value={rcSingleExamId} onChange={(e) => setRcSingleExamId(Number(e.target.value))} className="px-2.5 py-1.5 border border-slate-300 rounded-lg">
-                    {(masters?.exams || []).map((ex: any) => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
+                  <select value={classExams.some((e: any) => e.id === rcSingleExamId) ? rcSingleExamId : (classExams[0]?.id || rcSingleExamId)} onChange={(e) => setRcSingleExamId(Number(e.target.value))} className="px-2.5 py-1.5 border border-slate-300 rounded-lg">
+                    {classExams.map((ex: any) => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
                   </select>
                 </div>
               )}
@@ -3698,13 +4046,19 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
               if (code === 'UT2') return 'UT-II';
               if (code === 'HY') return 'Half Yearly';
               if (code === 'ANN') return 'Annual';
+              if (code === 'PB1') return 'Preboard I';
+              if (code === 'PB2') return 'Preboard II';
               return ex.name;
             };
+            const isPreboardReportCard =
+              rcExamMode === 'SINGLE' && examsUsed.length === 1 && isPreboardExam(examsUsed[0]);
             const reportBannerSubtitle =
               rcExamMode === 'HALF_YEARLY_CONSOLIDATED'
                 ? 'HALF-YEARLY CONSOLIDATED RESULT'
                 : rcExamMode === 'ANNUAL_CONSOLIDATED'
-                ? 'ANNUAL CONSOLIDATED RESULT'
+                ? isBoardClass10Or12(selectedClassObj)
+                  ? 'FINAL CONSOLIDATED RESULT (WITH PREBOARDS)'
+                  : 'ANNUAL CONSOLIDATED RESULT'
                 : `${examsUsed[0]?.name?.toUpperCase() || 'EXAMINATION'} RESULT`;
 
             return (
@@ -3728,6 +4082,28 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     (stu.subjects || []).length > 0 &&
                     (stu.subjects || []).every((s: any) => Number(s.maxMarks) === 100);
                   const isLastStudent = stuIdx === studentsToRender.length - 1;
+
+                  if (isPreboardReportCard) {
+                    return (
+                      <div key={stu.studentId} className={!isLastStudent ? 'print-page-break' : ''}>
+                        {studentsToRender.length > 1 && (
+                          <div className="no-print max-w-[210mm] mx-auto mb-1.5 flex items-center justify-between text-[11px] font-semibold text-slate-500 px-1">
+                            <span>Preboard Marksheet {stuIdx + 1} of {studentsToRender.length}</span>
+                            <span>Roll {String(stu.rollNo).padStart(2, '0')} · {stu.studentName}</span>
+                          </div>
+                        )}
+                        <PreboardReportCard
+                          stu={stu}
+                          profile={profile}
+                          sessionName={sessionName}
+                          examName={examsUsed[0]?.name || 'Preboard'}
+                          classNameLabel={classLabelForRc}
+                          sectionNameLabel={sectionLabelForRc}
+                          classObj={selectedClassObj}
+                        />
+                      </div>
+                    );
+                  }
 
                   return (
                     <div
@@ -3928,7 +4304,9 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                           <div>{isMultiExam ? 'Weighted' : 'Total'}</div>
                           <div>Marks</div>
                           <div className="text-[10px] font-normal text-slate-200">
-                            {isMultiExam ? (rcExamMode === 'HALF_YEARLY_CONSOLIDATED' ? '(100)' : rcExamMode === 'ANNUAL_CONSOLIDATED' ? '(200)' : `(${totalMaxRounded})`) : `(${examsUsed[0]?.maxMarks || 100})`}
+                            {isMultiExam
+                              ? `(${Math.round(examsUsed.reduce((sum: number, ex: any) => sum + Number(ex.maxMarks || 0), 0)) || (rcExamMode === 'HALF_YEARLY_CONSOLIDATED' ? 100 : isBoardClass10Or12(selectedClassObj) ? 300 : 200)})`
+                              : `(${examsUsed[0]?.maxMarks || 100})`}
                           </div>
                         </th>
                         <th rowSpan={isMultiExam ? 2 : 1} className="py-1 px-1.5 text-center border border-[#6E89B2] w-14">
@@ -4204,7 +4582,11 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
               <div>
                 <h3 className="text-lg font-extrabold text-[#0B1F3A] leading-tight">Cumulative Marksheet</h3>
                 <p className="text-xs text-slate-600">
-                  Class-wise Consolidated Result (UT-I + Half Yearly + UT-II + Annual)
+                  Class-wise Consolidated Result (
+                  {isBoardClass10Or12(selectedClassObj)
+                    ? 'UT-I + Half Yearly (Cons.) · Preboard I (80 Th + 20 Pr) · Preboard II (80 Th + 20 Pr)'
+                    : 'UT-I + Half Yearly + UT-II + Annual'}
+                  )
                 </p>
               </div>
             </div>
@@ -4273,6 +4655,12 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     (lastBlk?.key === 'ANNUAL_CONSOLIDATED' || lastBlk?.key === 'HALF_YEARLY_CONSOLIDATED') &&
                     (lastBlk?.data?.examsUsed?.length || 0) > 1;
                   const isMultiBlk = cumData.blocks.length > 1;
+                  const isPbBlkExcel = (blk: any) =>
+                    blk?.data?.examsUsed?.length === 1 && isPreboardExam(blk.data.examsUsed[0]);
+                  const hasPbBlkExcel = cumData.blocks.some((b: any) =>
+                    (b.data?.examsUsed || []).some((ex: any) => isPreboardExam(ex))
+                  );
+                  const isMultiBlkWithPbExcel = isMultiBlk && hasPbBlkExcel;
                   const brExams: any[] = isConsBreak ? lastBlk.data.examsUsed : [];
                   const getExamCap = (ex: any, subId: number) => {
                     const sampleSub = cumData.students
@@ -4371,12 +4759,46 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                         let allEX = true;
                         let subMax = 0;
                         st.examResults.forEach((er: any, bIdx: number) => {
+                          const blk = cumData.blocks[bIdx];
                           const subCell = (er.subjects || []).find((x: any) => x.subjectId === sub.subjectId);
                           const cap = Number(subCell?.rawMaxMarks || getBlkCap(bIdx, sub.subjectId));
                           const isEX = subCell?.grade === 'EX' || subCell?.result === 'EX';
                           if (!isEX) {
                             allEX = false;
                             subMax += cap;
+                          }
+                          if (isPbBlkExcel(blk)) {
+                            const exId = blk.data.examsUsed[0].id;
+                            const cfgO = (masters?.examSubjectConfigs || []).find(
+                              (cfg: any) => cfg.classId === classId && cfg.subjectId === sub.subjectId && cfg.examId === exId
+                            );
+                            const defTh = cap === 100 ? 80 : Math.round(cap * 0.8);
+                            const thCap =
+                              cfgO?.theoryMaxMarks !== null && cfgO?.theoryMaxMarks !== undefined
+                                ? Number(cfgO.theoryMaxMarks)
+                                : defTh;
+                            const prCap =
+                              cfgO?.practicalMaxMarks !== null && cfgO?.practicalMaxMarks !== undefined
+                                ? Number(cfgO.practicalMaxMarks)
+                                : Math.max(0, cap - thCap);
+                            const nonNumCode =
+                              subCell?.grade === 'AB' || subCell?.result === 'FAIL (AB)'
+                                ? 'AB'
+                                : isEX
+                                ? 'EX'
+                                : subCell?.grade === 'NA'
+                                ? 'NA'
+                                : null;
+                            row[`${sub.subjectName}_${er.label}_Th(${thCap})`] = nonNumCode
+                              ? nonNumCode
+                              : subCell?.theoryMarks !== null && subCell?.theoryMarks !== undefined
+                              ? Number(subCell.theoryMarks)
+                              : '';
+                            row[`${sub.subjectName}_${er.label}_Pr(${prCap})`] = nonNumCode
+                              ? nonNumCode
+                              : subCell?.practicalMarks !== null && subCell?.practicalMarks !== undefined
+                              ? Number(subCell.practicalMarks)
+                              : '';
                           }
                           if (subCell?.marksObtained !== null && subCell?.marksObtained !== undefined) {
                             hasNum = true;
@@ -4389,7 +4811,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                           }
                         });
                         const roundedT = hasNum ? Math.round(sumNum) : null;
-                        if (cumData.blocks.length > 1) {
+                        if (cumData.blocks.length > 1 && !hasPbBlkExcel) {
                           row[`${sub.subjectName}_T(${subMax})`] =
                             roundedT !== null ? roundedT : allEX ? 'EX' : hasAB ? 'AB' : '';
                         }
@@ -4444,20 +4866,24 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                   }
 
                   const overallGrandMax = rawRecords.reduce((mx: number, r: any) => Math.max(mx, r.grandMax), 0);
-                  const rows = rawRecords.map((r: any) => ({
-                    ...r.row,
-                    [`Total(${overallGrandMax})`]: r.grandObt,
-                    Percentage: r.pct,
-                    Grade: r.grade,
-                    Result: r.finalResult === 'PASS' ? 'Pass' : r.finalResult === 'PENDING' ? 'Pending' : 'Imp',
-                    Rank: r.rank,
-                  }));
+                  const rows = rawRecords.map((r: any) =>
+                    isMultiBlkWithPbExcel
+                      ? { ...r.row }
+                      : {
+                          ...r.row,
+                          [`Total(${overallGrandMax})`]: r.grandObt,
+                          Percentage: r.pct,
+                          Grade: r.grade,
+                          Result: r.finalResult === 'PASS' ? 'Pass' : r.finalResult === 'PENDING' ? 'Pending' : 'Imp',
+                          Rank: r.rank,
+                        }
+                  );
 
                   const sheets: Array<{ sheetName: string; rows: Array<Record<string, any>> }> = [
                     { sheetName: 'Cumulative Marksheet', rows },
                   ];
 
-                  if (cumIncludeGradeDist) {
+                  if (cumIncludeGradeDist && !isMultiBlkWithPbExcel) {
                     const grades = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2', 'D', 'E'];
                     const countRow: Record<string, any> = { Metric: 'No. of Students' };
                     const pctRow: Record<string, any> = { Metric: 'Percentage (%)' };
@@ -4565,11 +4991,25 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
               <div className="lg:col-span-3">
                 <label className="block font-bold text-[#0B1F3A] mb-1">Exam Type</label>
                 <select
-                  value={cumShowCustomLayout || cumSelectedKeys.length > 1 ? 'CUSTOM_MULTI' : cumSelectedKeys[0]}
+                  value={(() => {
+                    const isBoard = isBoardClass10Or12(selectedClassObj);
+                    if (isBoard) {
+                      const boardKeys = getBoardCumDefaultKeys(classExams);
+                      const isBoardDefault =
+                        !cumShowCustomLayout &&
+                        cumSelectedKeys.length === boardKeys.length &&
+                        boardKeys.every((k) => cumSelectedKeys.includes(k));
+                      if (isBoardDefault) return 'ALL_EXAMS_BOARD';
+                    }
+                    return cumShowCustomLayout || cumSelectedKeys.length > 1 ? 'CUSTOM_MULTI' : cumSelectedKeys[0];
+                  })()}
                   onChange={(e) => {
                     const val = e.target.value;
                     if (val === 'CUSTOM_MULTI') {
                       setCumShowCustomLayout(true);
+                    } else if (val === 'ALL_EXAMS_BOARD') {
+                      setCumShowCustomLayout(false);
+                      setCumSelectedKeys(getBoardCumDefaultKeys(classExams));
                     } else {
                       setCumShowCustomLayout(false);
                       setCumSelectedKeys([val]);
@@ -4577,9 +5017,13 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                   }}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg bg-white text-slate-800 font-medium"
                 >
-                  <option value="ANNUAL_CONSOLIDATED">Annual Consolidated</option>
-                  <option value="HALF_YEARLY_CONSOLIDATED">Half-Yearly Consolidated</option>
-                  {(masters?.exams || []).map((ex: any) => (
+                  {isBoardClass10Or12(selectedClassObj) ? (
+                    <option value="ALL_EXAMS_BOARD">All Exams (HY Cons. · Preboard I · Preboard II)</option>
+                  ) : (
+                    <option value="ANNUAL_CONSOLIDATED">Annual Consolidated</option>
+                  )}
+                  <option value="HALF_YEARLY_CONSOLIDATED">Half-Yearly Consolidated (UT-I + Half Yearly)</option>
+                  {classExams.map((ex: any) => (
                     <option key={ex.id} value={`EXAM_${ex.id}`}>
                       {ex.name}
                     </option>
@@ -4601,7 +5045,11 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                   onClick={() => {
                     setErr('');
                     setMsg('');
-                    setCumSelectedKeys(['ANNUAL_CONSOLIDATED']);
+                    setCumSelectedKeys(
+                      isBoardClass10Or12(selectedClassObj)
+                        ? getBoardCumDefaultKeys(classExams)
+                        : ['ANNUAL_CONSOLIDATED']
+                    );
                     setCumShowCustomLayout(false);
                     setCumIncludeGradeDist(true);
                     setCumIncludeSubjectAvg(true);
@@ -4659,9 +5107,11 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
               <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5 text-xs">
                 <span className="font-semibold text-slate-600 mr-1">Dynamic Columns:</span>
                 {[
-                  ...(masters?.exams || []).map((ex: any) => ({ key: `EXAM_${ex.id}`, label: ex.name })),
+                  ...classExams.map((ex: any) => ({ key: `EXAM_${ex.id}`, label: ex.name })),
                   { key: 'HALF_YEARLY_CONSOLIDATED', label: 'Half-Yearly Consolidated' },
-                  { key: 'ANNUAL_CONSOLIDATED', label: 'Annual Consolidated' },
+                  ...(isBoardClass10Or12(selectedClassObj)
+                    ? []
+                    : [{ key: 'ANNUAL_CONSOLIDATED', label: 'Annual Consolidated' }]),
                 ].map((opt) => {
                   const checked = cumSelectedKeys.includes(opt.key);
                   return (
@@ -4701,20 +5151,35 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
               (lastBlock?.key === 'ANNUAL_CONSOLIDATED' || lastBlock?.key === 'HALF_YEARLY_CONSOLIDATED') &&
               (lastBlock?.data?.examsUsed?.length || 0) > 1;
             const isMultiBlock = cumData.blocks.length > 1;
-            const showTotalColumn = isSingleConsolidatedBreakdown || isMultiBlock;
+            const isPreboardBlock = (b: any) =>
+              b?.data?.examsUsed?.length === 1 && isPreboardExam(b.data.examsUsed[0]);
+            const hasPreboardBlock = cumData.blocks.some((b: any) =>
+              (b.data?.examsUsed || []).some((ex: any) => isPreboardExam(ex))
+            );
+            const isMultiBlockWithPreboard = isMultiBlock && hasPreboardBlock;
+            const showTotalColumn = (isSingleConsolidatedBreakdown || isMultiBlock) && !hasPreboardBlock;
+            const getPreboardSplitCaps = (b: any, totalCap: number, subjectId: number) => {
+              const exId = b?.data?.examsUsed?.[0]?.id;
+              const cfgO = (masters?.examSubjectConfigs || []).find(
+                (cfg: any) => cfg.classId === classId && cfg.subjectId === subjectId && cfg.examId === exId
+              );
+              const defTh = totalCap === 100 ? 80 : Math.round(totalCap * 0.8);
+              const thCap =
+                cfgO?.theoryMaxMarks !== null && cfgO?.theoryMaxMarks !== undefined
+                  ? Number(cfgO.theoryMaxMarks)
+                  : defTh;
+              const prCap =
+                cfgO?.practicalMaxMarks !== null && cfgO?.practicalMaxMarks !== undefined
+                  ? Number(cfgO.practicalMaxMarks)
+                  : Math.max(0, totalCap - thCap);
+              return { thCap, prCap };
+            };
             const breakdownExams: Array<{ id: number; code: string; name: string; weightage: number; maxMarks: number }> =
               isSingleConsolidatedBreakdown ? lastBlock.data.examsUsed : [];
 
             const sampleExamResults = cumData.students[0]?.examResults || [];
             const sampleFinalSubjects = sampleExamResults[sampleExamResults.length - 1]?.subjects || [];
-            const shortExamLabel = (codeOrName: string) => {
-              const c = (codeOrName || '').toUpperCase();
-              if (c === 'UT1') return 'UT-I';
-              if (c === 'UT2') return 'UT-II';
-              if (c === 'ANN') return 'AN';
-              if (c === 'HY') return 'HY';
-              return c;
-            };
+            const shortExamLabel = (codeOrName: string) => shortExamCodeLabel(codeOrName);
             const shortExamHeader = (ex: { id: number; code: string; weightage: number; maxMarks: number }, subjectId?: number) => {
               const label = shortExamLabel(ex.code || '');
               const subObj = subjectId ? sampleFinalSubjects.find((s: any) => s.subjectId === subjectId) : null;
@@ -4962,7 +5427,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     {profile?.affiliationNo ? `  (${profile.affiliationNo})` : '  (CBSE)'}
                   </p>
                   <div className="mt-2 px-6 py-1 rounded-full bg-[#0B1F3A] border-2 border-[#E0B145] text-white text-xs font-bold tracking-wide uppercase shadow-xs">
-                    CUMULATIVE MARKSHEET ({cumData.blocks.map((b: any) => b.label).join(' + ').toUpperCase()})
+                    CUMULATIVE MARKSHEET ({cumData.blocks.map((b: any) => b.label).join(isMultiBlockWithPreboard ? ' · ' : ' + ').toUpperCase()})
                   </div>
                 </div>
 
@@ -4978,32 +5443,44 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                         <th rowSpan={2} className="cum-sticky-col-1 z-40 bg-[#0B1F3A] py-1.5 px-1.5 text-center border-r border-b border-black">Roll<br />No.</th>
                         <th rowSpan={2} className="cum-sticky-col-2 z-40 bg-[#0B1F3A] py-1.5 px-2 text-left border-r border-b border-black whitespace-nowrap">Student Name</th>
                         <th rowSpan={2} className="bg-[#0B1F3A] py-1.5 px-2 text-left border-r border-b border-black whitespace-nowrap">Father&apos;s Name</th>
-                        {cumData.subjects.map((sub: any) => (
+                        {cumData.subjects.map((sub: any) => {
+                          const blocksColSpan = cumData.blocks.reduce(
+                            (sum: number, b: any) => sum + (isPreboardBlock(b) ? 3 : 1),
+                            0
+                          );
+                          return (
                           <th
                             key={sub.subjectId}
                             colSpan={
                               isSingleConsolidatedBreakdown
                                 ? breakdownExams.length + 1
-                                : isMultiBlock
-                                ? cumData.blocks.length + 1
-                                : 1
+                                : showTotalColumn
+                                ? blocksColSpan + 1
+                                : blocksColSpan
                             }
                             className="py-1 px-1.5 text-center border-r border-b border-black bg-[#0E274A]"
                           >
                             <div className="font-bold leading-tight whitespace-nowrap">{sub.subjectName}</div>
-                            <div className="text-[10px] font-semibold text-slate-200">
-                              ({subjectHeaderMaxMap[sub.subjectId] ?? sub.maxMarks})
-                            </div>
+                            {!isMultiBlockWithPreboard && (
+                              <div className="text-[10px] font-semibold text-slate-200">
+                                ({subjectHeaderMaxMap[sub.subjectId] ?? sub.maxMarks})
+                              </div>
+                            )}
                           </th>
-                        ))}
-                        <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">
-                          <div>Total</div>
-                          <div className="text-[10px] font-normal">({grandTotalMax})</div>
-                        </th>
-                        <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">%</th>
-                        <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">Grade</th>
-                        <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">Result</th>
-                        <th rowSpan={2} className="py-1.5 px-1.5 text-center border-b border-black bg-[#0E274A]">Rank</th>
+                          );
+                        })}
+                        {!isMultiBlockWithPreboard && (
+                          <>
+                            <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">
+                              <div>Total</div>
+                              <div className="text-[10px] font-normal">({grandTotalMax})</div>
+                            </th>
+                            <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">%</th>
+                            <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">Grade</th>
+                            <th rowSpan={2} className="py-1.5 px-1.5 text-center border-r border-b border-black bg-[#0E274A]">Result</th>
+                            <th rowSpan={2} className="py-1.5 px-1.5 text-center border-b border-black bg-[#0E274A]">Rank</th>
+                          </>
+                        )}
                       </tr>
                       <tr>
                         {cumData.subjects.map((sub: any) =>
@@ -5029,6 +5506,26 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                             <React.Fragment key={sub.subjectId}>
                               {cumData.blocks.map((b: any, bIdx: number) => {
                                 const bh = getBlockHeader(b, bIdx, sub.subjectId);
+                                if (isPreboardBlock(b)) {
+                                  const { thCap, prCap } = getPreboardSplitCaps(b, bh.cap, sub.subjectId);
+                                  const prefix = isMultiBlock ? `${bh.label} ` : '';
+                                  return (
+                                    <React.Fragment key={`${sub.subjectId}-${b.key}`}>
+                                      <th className="py-1 px-1 text-center border-r border-b border-black text-[9px] font-semibold bg-[#DCE6F5] text-[#0B1F3A] leading-tight whitespace-nowrap">
+                                        <div>{prefix}Th</div>
+                                        <div className="font-normal">({thCap})</div>
+                                      </th>
+                                      <th className="py-1 px-1 text-center border-r border-b border-black text-[9px] font-semibold bg-[#E2F0E9] text-[#0B1F3A] leading-tight whitespace-nowrap">
+                                        <div>{prefix}Pr</div>
+                                        <div className="font-normal">({prCap})</div>
+                                      </th>
+                                      <th className="py-1 px-1 text-center border-r border-b border-black text-[9px] font-extrabold bg-[#CFE0F5] text-[#0B1F3A] leading-tight whitespace-nowrap">
+                                        <div>{prefix}Tot</div>
+                                        <div className="font-normal">({bh.cap})</div>
+                                      </th>
+                                    </React.Fragment>
+                                  );
+                                }
                                 return (
                                   <th
                                     key={`${sub.subjectId}-${b.key}`}
@@ -5097,9 +5594,49 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                               }
                               return (
                                 <React.Fragment key={sub.subjectId}>
-                                  {st.examResults.map((er: any) => {
+                                  {st.examResults.map((er: any, bIdx: number) => {
+                                    const blk = cumData.blocks[bIdx];
                                     const subCell = (er.subjects || []).find((x: any) => x.subjectId === sub.subjectId);
                                     const isSingleOnly = !showTotalColumn;
+                                    if (isPreboardBlock(blk)) {
+                                      const eb0 = (subCell?.examBreakdown || [])[0];
+                                      const code = String(eb0?.resultCode || '').toUpperCase();
+                                      const nonNumCode =
+                                        code === 'AB' || subCell?.result === 'FAIL (AB)' || subCell?.grade === 'AB'
+                                          ? 'AB'
+                                          : code === 'EX' || subCell?.result === 'EX' || subCell?.grade === 'EX'
+                                          ? 'EX'
+                                          : code === 'NA' || subCell?.grade === 'NA'
+                                          ? 'NA'
+                                          : null;
+                                      const thVal = nonNumCode
+                                        ? nonNumCode
+                                        : subCell?.theoryMarks !== null && subCell?.theoryMarks !== undefined
+                                        ? formatMark(subCell.theoryMarks)
+                                        : '—';
+                                      const prVal = nonNumCode
+                                        ? nonNumCode
+                                        : subCell?.practicalMarks !== null && subCell?.practicalMarks !== undefined
+                                        ? formatMark(subCell.practicalMarks)
+                                        : '—';
+                                      const totVal =
+                                        subCell?.marksObtained !== null && subCell?.marksObtained !== undefined
+                                          ? String(Math.round(Number(subCell.marksObtained)))
+                                          : nonNumCode || subCell?.grade || '—';
+                                      return (
+                                        <React.Fragment key={`${sub.subjectId}-${er.key}`}>
+                                          <td className="py-1 px-1 text-center font-mono tabular-nums border-r border-b border-black text-slate-700">
+                                            {thVal}
+                                          </td>
+                                          <td className="py-1 px-1 text-center font-mono tabular-nums border-r border-b border-black text-slate-700 bg-emerald-50/20">
+                                            {prVal}
+                                          </td>
+                                          <td className="py-1 px-1 text-center font-mono tabular-nums font-bold border-r border-b border-black bg-[#FFF8DB] text-[#0B1F3A]">
+                                            {totVal}
+                                          </td>
+                                        </React.Fragment>
+                                      );
+                                    }
                                     const cellVal =
                                       subCell?.marksObtained !== null && subCell?.marksObtained !== undefined
                                         ? isSingleOnly
@@ -5125,26 +5662,30 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                                 </React.Fragment>
                               );
                             })}
-                            <td className="py-1 px-1.5 text-center font-mono tabular-nums font-bold border-r border-b border-black bg-slate-50 text-[#0B1F3A]">
-                              {Math.round(Number(comp?.grandObtained ?? 0)).toLocaleString('en-IN')}
-                              {comp?.grandMax !== undefined && comp.grandMax !== grandTotalMax && grandTotalMax > 0 && (
-                                <span className="ml-0.5 text-[9px] font-normal text-slate-500">/{comp.grandMax}</span>
-                              )}
-                            </td>
-                            <td className="py-1 px-1.5 text-center font-mono tabular-nums font-semibold border-r border-b border-black bg-slate-50 text-[#0B1F3A]">
-                              {Number(comp?.pct ?? 0).toFixed(1)}
-                            </td>
-                            <td className="py-1 px-1.5 text-center border-r border-b border-black bg-slate-50">
-                              <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${gradeBadgeCls(comp?.grade || '')}`}>
-                                {comp?.grade || '—'}
-                              </span>
-                            </td>
-                            <td className={`py-1 px-1.5 text-center font-semibold border-r border-b border-black bg-slate-50 ${comp?.finalResult === 'PASS' ? 'text-[#0B1F3A]' : 'text-red-700'}`}>
-                              {comp?.finalResult === 'PASS' ? 'Pass' : comp?.finalResult === 'PENDING' ? 'Pending' : 'Imp'}
-                            </td>
-                            <td className="py-1 px-1.5 text-center font-mono tabular-nums font-bold border-b border-black bg-slate-50 text-[#0B1F3A]">
-                              {comp?.rank ?? '—'}
-                            </td>
+                            {!isMultiBlockWithPreboard && (
+                              <>
+                                <td className="py-1 px-1.5 text-center font-mono tabular-nums font-bold border-r border-b border-black bg-slate-50 text-[#0B1F3A]">
+                                  {Math.round(Number(comp?.grandObtained ?? 0)).toLocaleString('en-IN')}
+                                  {comp?.grandMax !== undefined && comp.grandMax !== grandTotalMax && grandTotalMax > 0 && (
+                                    <span className="ml-0.5 text-[9px] font-normal text-slate-500">/{comp.grandMax}</span>
+                                  )}
+                                </td>
+                                <td className="py-1 px-1.5 text-center font-mono tabular-nums font-semibold border-r border-b border-black bg-slate-50 text-[#0B1F3A]">
+                                  {Number(comp?.pct ?? 0).toFixed(1)}
+                                </td>
+                                <td className="py-1 px-1.5 text-center border-r border-b border-black bg-slate-50">
+                                  <span className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold ${gradeBadgeCls(comp?.grade || '')}`}>
+                                    {comp?.grade || '—'}
+                                  </span>
+                                </td>
+                                <td className={`py-1 px-1.5 text-center font-semibold border-r border-b border-black bg-slate-50 ${comp?.finalResult === 'PASS' ? 'text-[#0B1F3A]' : 'text-red-700'}`}>
+                                  {comp?.finalResult === 'PASS' ? 'Pass' : comp?.finalResult === 'PENDING' ? 'Pending' : 'Imp'}
+                                </td>
+                                <td className="py-1 px-1.5 text-center font-mono tabular-nums font-bold border-b border-black bg-slate-50 text-[#0B1F3A]">
+                                  {comp?.rank ?? '—'}
+                                </td>
+                              </>
+                            )}
                           </tr>
                         );
                       })}
@@ -5152,6 +5693,12 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                   </table>
                 </div>
 
+                {isMultiBlockWithPreboard ? (
+                  <div className="bg-amber-50 border border-amber-200 rounded-lg px-3.5 py-2 text-[11px] text-amber-900">
+                    <strong>Note:</strong> UT-I + Half Yearly is consolidated, while Preboard I and Preboard II are displayed separately without combining their marks. Select a single exam (e.g. Preboard I, Preboard II, or Half-Yearly Consolidated) to view Total, Percentage, Grade, Result, Rank, and summary analytics.
+                  </div>
+                ) : (
+                  <>
                 {/* Last Page Summary — Grade-wise Distribution & Subject-wise Average (Optional in Print/Preview) */}
                 <div className={`print-page-break ${cumIncludeGradeDist || cumIncludeSubjectAvg ? '' : 'no-print'}`} />
                 <div className={`pt-1 grid grid-cols-1 lg:grid-cols-2 gap-4 ${cumIncludeGradeDist || cumIncludeSubjectAvg ? '' : 'no-print'}`}>
@@ -5268,6 +5815,8 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     </div>
                   </div>
                 </div>
+                  </>
+                )}
               </div>
             );
           })()}
@@ -5455,18 +6004,38 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     }}
                     className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
                   >
-                    {(masters?.exams || []).map((ex: any) => (
-                      <option key={ex.id} value={`EXAM_${ex.id}`}>{ex.name}</option>
+                    {(meritClassFilter
+                      ? filterExamsForClass(activeExamsAll, activeClasses.find((c: any) => c.id === meritClassFilter))
+                      : activeExamsAll
+                    ).map((ex: any) => (
+                      <option key={ex.id} value={`EXAM_${ex.id}`}>
+                        {ex.name}
+                        {!meritClassFilter && ex.applicableClasses && ex.applicableClasses !== 'ALL'
+                          ? ` (${getExamScopeLabel(ex.applicableClasses)})`
+                          : ''}
+                      </option>
                     ))}
                     <option value="HALF_YEARLY_CONSOLIDATED">Half-Yearly Consolidated</option>
-                    <option value="ANNUAL_CONSOLIDATED">Annual Consolidated</option>
+                    <option value="ANNUAL_CONSOLIDATED">
+                      {meritClassFilter && isBoardClass10Or12(activeClasses.find((c: any) => c.id === meritClassFilter))
+                        ? 'Final Consolidated (with Preboards)'
+                        : 'Annual Consolidated'}
+                    </option>
                   </select>
                 </div>
                 <div>
                   <label className="block font-semibold text-slate-600 mb-1">Class Filter</label>
                   <select
                     value={meritClassFilter}
-                    onChange={(e) => setMeritClassFilter(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextCid = Number(e.target.value);
+                      setMeritClassFilter(nextCid);
+                      if (nextCid && meritExamMode === 'SINGLE') {
+                        const targetCls = activeClasses.find((c: any) => c.id === nextCid);
+                        const eq = pickEquivalentExamId(examId, activeExamsAll, targetCls);
+                        if (eq && eq !== examId) setExamId(eq);
+                      }
+                    }}
                     className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
                   >
                     <option value={0}>All Classes</option>
@@ -5528,7 +6097,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => exportPrintPdf({ suggestedFileName: 'SGTB_Result_Analysis.pdf' })}
+                  onClick={() => exportPrintPdf({ landscape: isLandscapeAnalysis, suggestedFileName: 'SGTB_Result_Analysis.pdf' })}
                   className="px-4 py-1.5 bg-[#0B1F3A] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5"
                 >
                   <Printer className="w-3.5 h-3.5" /> Print / PDF
@@ -6216,10 +6785,18 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                                 return (
                                   <React.Fragment key={ex.id}>
                                     <td className="py-2 px-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
-                                      {cell?.avgPct !== null && cell?.avgPct !== undefined ? `${Number(cell.avgPct).toFixed(1)}%` : '—'}
+                                      {cell?.notApplicable ? (
+                                        <span className="text-[10px] font-sans font-normal text-slate-400">N/A</span>
+                                      ) : cell?.avgPct !== null && cell?.avgPct !== undefined ? (
+                                        `${Number(cell.avgPct).toFixed(1)}%`
+                                      ) : (
+                                        '—'
+                                      )}
                                     </td>
                                     <td className="py-2 px-2 text-right font-mono tabular-nums font-bold bg-slate-50/70">
-                                      {d === null || d === undefined ? (
+                                      {cell?.notApplicable ? (
+                                        <span className="text-slate-300">—</span>
+                                      ) : d === null || d === undefined ? (
                                         <span className="text-slate-400">—</span>
                                       ) : d > 0 ? (
                                         <span className="text-emerald-700">+{Number(d).toFixed(1)}%</span>
@@ -6262,23 +6839,39 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
         );
       })()}
 
-      {/* 4B. CLASSWISE BLANK MARKS SLIP */}
+      {/* 4B. CLASSWISE BLANK MARKS SLIP (FULL A4 PORTRAIT FIT) */}
       {subTab === 'blank_slip' && (() => {
         const slipStudents: any[] = slipData?.students || [];
         const slipClsLabel = slipData?.classInfo?.name || clsName;
-        const slipSecLabel = slipData?.sectionInfo?.name || sections.find((s: any) => s.id === slipSectionId)?.name || secName || 'A';
-        const slipExamLabel = slipData?.examInfo?.name || (masters?.exams || []).find((e: any) => e.id === examId)?.name || 'UT-I';
+        const slipSecLabel =
+          slipSectionId === 0
+            ? 'ALL'
+            : slipData?.sectionInfo?.name || sections.find((s: any) => s.id === slipSectionId)?.name || secName || 'A';
+        const slipExamLabel = slipData?.examInfo?.name || classExams.find((e: any) => e.id === examId)?.name || classExams[0]?.name || 'UT-I';
+        const selectedSlipSubject = slipSubjectId
+          ? (slipData?.subjects || []).find((s: any) => s.subjectId === slipSubjectId) ||
+            allocatedSubjects.find((a: any) => a.subjectId === slipSubjectId)
+          : null;
 
         const classCode = slipClsLabel.replace(/^class\s*/i, '').trim();
         const secCode = slipSecLabel.replace(/^sec(tion)?\s*/i, '').trim();
-        const classSecCode = `${classCode}-${secCode}`;
+        const classSecCode = secCode ? `${classCode}-${secCode}` : classCode;
 
-        // Exactly 30 rows on left and 30 on right (or half if > 60)
-        const rowsCount = Math.max(30, Math.ceil(slipStudents.length / 2));
+        // 30 rows per column × 2 columns = 60 students per A4 Portrait full page
+        const rowsPerCol = 30;
+        const pageCapacity = rowsPerCol * 2;
+        const slipPages: any[][] = [];
+        for (let offset = 0; offset < slipStudents.length; offset += pageCapacity) {
+          slipPages.push(slipStudents.slice(offset, offset + pageCapacity));
+        }
+        if (slipPages.length === 0) {
+          slipPages.push([]);
+        }
 
         const handleExportBlankSlipExcel = () => {
           const rows = slipStudents.map((s: any) => ({
             Roll_No: s.rollNo,
+            Section: s.sectionName || slipSecLabel,
             Student_Name: (s.studentName || '').toUpperCase(),
             Marks_Obtained: '',
           }));
@@ -6301,6 +6894,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                       setClassId(cid);
                       const classSecs = (masters?.sections || []).filter((s: any) => s.classId === cid);
                       setSlipSectionId(classSecs[0]?.id || 0);
+                      setSlipSubjectId(0);
                     }}
                     className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
                   >
@@ -6316,6 +6910,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     onChange={(e) => setSlipSectionId(Number(e.target.value))}
                     className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
                   >
+                    <option value={0}>All Sections</option>
                     {sections.map((s: any) => (
                       <option key={s.id} value={s.id}>{s.name}</option>
                     ))}
@@ -6328,8 +6923,21 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                     onChange={(e) => setExamId(Number(e.target.value))}
                     className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
                   >
-                    {(masters?.exams || []).map((ex: any) => (
+                    {classExams.map((ex: any) => (
                       <option key={ex.id} value={ex.id}>{ex.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Subject</label>
+                  <select
+                    value={slipSubjectId}
+                    onChange={(e) => setSlipSubjectId(Number(e.target.value))}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value={0}>Blank (Write by Hand)</option>
+                    {allocatedSubjects.map((a: any) => (
+                      <option key={a.subjectId} value={a.subjectId}>{a.subjectName}</option>
                     ))}
                   </select>
                 </div>
@@ -6354,7 +6962,7 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                   }
                   className="px-3.5 py-1.5 bg-[#C89B3C] text-[#0B1F3A] text-xs font-bold rounded-lg flex items-center gap-1.5 hover:bg-[#DCB860]"
                 >
-                  <Eye className="w-3.5 h-3.5" /> Print Preview
+                  <Eye className="w-3.5 h-3.5" /> Print Preview (A4 Portrait)
                 </button>
                 <button
                   type="button"
@@ -6378,124 +6986,164 @@ export const AcademicsView: React.FC<AcademicsViewProps> = ({
                 Loading blank marks slip...
               </div>
             ) : (
-              <div className="bg-white border-2 border-black p-3 sm:p-5 text-black font-sans shadow-sm print:shadow-none print:border-black print:p-2">
-                {/* Status Bar */}
-                <div className="text-[10px] text-right text-slate-500 font-medium mb-1 print:hidden">
-                  Roster status: Ready | Capacity: {rowsCount * 2} students per subject slip
-                </div>
+              <div className="space-y-6 print:space-y-0">
+                {slipPages.map((pageStudents, pageIdx) => {
+                  const hasNextPage = pageIdx < slipPages.length - 1;
+                  return (
+                    <div
+                      key={pageIdx}
+                      className={`blank-slip-a4-page border-2 border-black p-3 sm:p-4 font-sans shadow-sm ${
+                        hasNextPage ? 'blank-slip-page-break' : ''
+                      }`}
+                    >
+                      {/* Top Header & Metadata Bar */}
+                      <div>
+                        <div className="no-print text-[10px] text-right text-slate-500 font-medium mb-1">
+                          A4 Portrait Full Page · {slipStudents.length} Students · Page {pageIdx + 1} of {slipPages.length}
+                        </div>
 
-                {/* Printable School Header */}
-                <div className="text-center pb-1.5 border-b-2 border-black">
-                  <h1 className="text-base sm:text-lg font-black tracking-tight text-black uppercase">
-                    {profile?.schoolName || 'SHRI GURU TEG BAHADUR PLATINUM SCHOOL'}
-                  </h1>
-                  <div className="text-[11px] sm:text-xs font-black uppercase text-black tracking-wide mt-0.5">
-                    SESSION {sessionName} &nbsp;|&nbsp; CLASS / SECTION: {classSecCode}
-                  </div>
-                </div>
+                        <div className="text-center pb-1.5 border-b-2 border-black">
+                          <h1 className="text-base sm:text-lg font-black tracking-tight text-black uppercase leading-tight">
+                            {profile?.schoolName || 'SHRI GURU TEG BAHADUR PLATINUM SCHOOL'}
+                          </h1>
+                          <div className="text-[11px] font-black uppercase text-black tracking-wide mt-0.5 flex items-center justify-center gap-2">
+                            <span>SESSION {sessionName}</span>
+                            <span>|</span>
+                            <span>CLASS / SECTION: {classSecCode}</span>
+                            {slipPages.length > 1 && (
+                              <>
+                                <span>|</span>
+                                <span>PAGE {pageIdx + 1}/{slipPages.length}</span>
+                              </>
+                            )}
+                          </div>
+                        </div>
 
-                {/* Examination, Subject, Max Marks bar */}
-                <div className="flex items-center justify-between text-xs font-black border-b-2 border-black py-1 px-1 mb-1.5 bg-slate-100 text-black">
-                  <div>
-                    <span>EXAMINATION : &nbsp;</span>
-                    <span className="font-extrabold uppercase">{slipExamLabel}</span>
-                  </div>
-                  <div>
-                    <span>SUBJECT: &nbsp;</span>
-                    <span className="font-mono tracking-widest font-normal underline decoration-dotted">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span>
-                  </div>
-                  <div>
-                    <span>MAX MARKS: &nbsp;</span>
-                    <span className="font-mono font-normal">_____</span>
-                  </div>
-                </div>
+                        <div className="grid grid-cols-12 items-center gap-2 text-[11px] font-black border-b-2 border-black py-1.5 px-1.5 mb-2 bg-slate-100 text-black">
+                          <div className="col-span-4 truncate">
+                            <span>EXAMINATION: </span>
+                            <span className="font-extrabold uppercase">{slipExamLabel}</span>
+                          </div>
+                          <div className="col-span-5 flex items-end gap-1.5">
+                            <span className="shrink-0">SUBJECT:</span>
+                            {selectedSlipSubject ? (
+                              <span className="font-extrabold uppercase truncate">{selectedSlipSubject.subjectName}</span>
+                            ) : (
+                              <span className="flex-1 border-b border-black h-3.5" />
+                            )}
+                          </div>
+                          <div className="col-span-3 flex items-end justify-end gap-1.5">
+                            <span className="shrink-0">MAX MARKS:</span>
+                            {selectedSlipSubject?.maxMarks ? (
+                              <span className="font-mono font-extrabold">{selectedSlipSubject.maxMarks}</span>
+                            ) : (
+                              <span className="w-12 border-b border-black h-3.5" />
+                            )}
+                          </div>
+                        </div>
+                      </div>
 
-                {/* Dual Column Table */}
-                <div className="overflow-x-auto print:overflow-visible">
-                  <table className="w-full border-collapse border border-black text-black bg-white">
-                    <thead className="bg-black text-white">
-                      <tr className="text-[10px] font-bold">
-                        <th className="py-1 px-0.5 text-center border border-black w-10">Roll</th>
-                        <th className="py-1 px-1.5 text-center border border-black">Student Name</th>
-                        <th className="py-1 px-0.5 text-center border border-black w-20">Marks</th>
+                      {/* Dual-Column 30×2 Full-Height Table */}
+                      <div className="blank-slip-table-wrap overflow-x-auto">
+                        <table className="blank-slip-table bg-white text-black">
+                          <colgroup>
+                            <col className="slip-col-roll" />
+                            <col className="slip-col-name" />
+                            <col className="slip-col-marks" />
+                            <col className="slip-col-roll" />
+                            <col className="slip-col-name" />
+                            <col className="slip-col-marks" />
+                          </colgroup>
+                          <thead className="bg-black text-white">
+                            <tr className="text-[10px] font-bold uppercase">
+                              <th className="py-1 px-0.5 text-center">Roll</th>
+                              <th className="py-1 px-1.5 text-left">Student Name</th>
+                              <th className="py-1 px-0.5 text-center">Marks</th>
+                              <th className="py-1 px-0.5 text-center">Roll</th>
+                              <th className="py-1 px-1.5 text-left">Student Name</th>
+                              <th className="py-1 px-0.5 text-center">Marks</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Array.from({ length: rowsPerCol }).map((_, i) => {
+                              const left = pageStudents[i];
+                              const right = pageStudents[i + rowsPerCol];
+                              return (
+                                <tr key={i} className="h-[22px] text-[10.5px] leading-tight">
+                                  <td className="text-center font-bold font-mono tabular-nums px-0.5">
+                                    {left ? left.rollNo : ''}
+                                  </td>
+                                  <td className="px-1.5 font-bold uppercase">
+                                    {left ? left.studentName : ''}
+                                  </td>
+                                  <td className="text-center">&nbsp;</td>
 
-                        <th className="py-1 px-0.5 text-center border border-black w-10">Roll</th>
-                        <th className="py-1 px-1.5 text-center border border-black">Student Name</th>
-                        <th className="py-1 px-0.5 text-center border border-black w-20">Marks</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {Array.from({ length: rowsCount }).map((_, i) => {
-                        const left = slipStudents[i];
-                        const right = slipStudents[i + rowsCount];
-                        return (
-                          <tr key={i} className="h-5 text-[10.5px] leading-tight">
-                            {/* Left Student */}
-                            <td className="border border-black text-center font-bold font-mono px-0.5 w-10">
-                              {left ? left.rollNo : ''}
-                            </td>
-                            <td className="border border-black px-1.5 font-bold uppercase truncate">
-                              {left ? left.studentName : ''}
-                            </td>
-                            <td className="border border-black text-center w-20">
-                              &nbsp;
-                            </td>
+                                  <td className="text-center font-bold font-mono tabular-nums px-0.5">
+                                    {right ? right.rollNo : ''}
+                                  </td>
+                                  <td className="px-1.5 font-bold uppercase">
+                                    {right ? right.studentName : ''}
+                                  </td>
+                                  <td className="text-center">&nbsp;</td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
 
-                            {/* Right Student */}
-                            <td className="border border-black text-center font-bold font-mono px-0.5 w-10">
-                              {right ? right.rollNo : ''}
-                            </td>
-                            <td className="border border-black px-1.5 font-bold uppercase truncate">
-                              {right ? right.studentName : ''}
-                            </td>
-                            <td className="border border-black text-center w-20">
-                              &nbsp;
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                      {/* Bottom Verification & Signatures (Guaranteed Single-Line Rows on A4 Portrait) */}
+                      <div className="mt-2 pt-2 border-t border-black space-y-2.5 text-[10.5px] font-black text-black shrink-0">
+                        <div className="blank-slip-sign-row">
+                          <div className="flex items-end gap-1.5 flex-1 min-w-0">
+                            <span className="shrink-0">Subject Teacher Sign:</span>
+                            <span className="inline-block w-28 border-b border-black h-3" />
+                          </div>
+                          <div className="flex items-end gap-4 shrink-0">
+                            <div className="flex items-end gap-1">
+                              <span>PASS:</span>
+                              <span className="inline-block w-12 border-b border-black h-3" />
+                            </div>
+                            <div className="flex items-end gap-1">
+                              <span>FAIL:</span>
+                              <span className="inline-block w-12 border-b border-black h-3" />
+                            </div>
+                            <div className="flex items-end gap-1">
+                              <span>ABSENT:</span>
+                              <span className="inline-block w-12 border-b border-black h-3" />
+                            </div>
+                          </div>
+                        </div>
 
-                {/* Bottom Verification & Signatures (Line 1, 2, 3) */}
-                <div className="mt-2.5 pt-2 space-y-2 text-[11px] sm:text-xs font-black text-black">
-                  {/* Line 1: Subject Teacher Sign, PASS, FAIL, ABSENT */}
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <span>Subject Teacher Sign:</span>{' '}
-                      <span className="font-mono font-normal">____________________</span>
+                        <div className="blank-slip-sign-row">
+                          <div className="flex items-end gap-1.5">
+                            <span>Date:</span>
+                            <span className="inline-block w-28 border-b border-black h-3" />
+                          </div>
+                          <div className="flex items-end gap-1.5">
+                            <span>Checked By:</span>
+                            <span className="inline-block w-32 border-b border-black h-3" />
+                          </div>
+                          <div className="flex items-end gap-1.5">
+                            <span>Data Entry:</span>
+                            <span className="inline-block w-32 border-b border-black h-3" />
+                          </div>
+                        </div>
+
+                        <div className="blank-slip-sign-row">
+                          <div className="flex items-end gap-1.5">
+                            <span>Principal Sign:</span>
+                            <span className="inline-block w-40 border-b border-black h-3" />
+                          </div>
+                          <div className="flex items-end gap-1.5">
+                            <span>Verified By:</span>
+                            <span className="inline-block w-40 border-b border-black h-3" />
+                          </div>
+                        </div>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-6 sm:gap-10">
-                      <div><span>PASS:</span> <span className="font-mono font-normal">________</span></div>
-                      <div><span>FAIL:</span> <span className="font-mono font-normal">________</span></div>
-                      <div><span>ABSENT:</span> <span className="font-mono font-normal">________</span></div>
-                    </div>
-                  </div>
-
-                  {/* Line 2: Date, Checked By, Data Entry */}
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <span>Date:</span> <span className="font-mono font-normal">____________________</span>
-                    </div>
-                    <div>
-                      <span>Checked By:</span> <span className="font-mono font-normal">____________________</span>
-                    </div>
-                    <div>
-                      <span>Data Entry:</span> <span className="font-mono font-normal">____________________</span>
-                    </div>
-                  </div>
-
-                  {/* Line 3: Principal Sign, Verified By */}
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <span>Principal Sign:</span> <span className="font-mono font-normal">____________________</span>
-                    </div>
-                    <div className="sm:pr-12">
-                      <span>Verified By:</span> <span className="font-mono font-normal">____________________</span>
-                    </div>
-                  </div>
-                </div>
+                  );
+                })}
               </div>
             )}
           </div>

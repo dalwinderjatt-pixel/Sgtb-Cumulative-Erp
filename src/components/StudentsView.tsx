@@ -67,6 +67,7 @@ interface StudentsViewProps {
   sessionId: number;
   initialMode?: string | null;
   initialPrintMode?: 'register' | 'idcard' | 'tc' | null;
+  navTick?: number;
   onOpenReportCard?: (studentId: number, classId: number, sectionId: number) => void;
   onOpenFeeReceipt?: (studentId: number) => void;
   onBack?: () => void;
@@ -98,6 +99,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   sessionId,
   initialMode,
   initialPrintMode,
+  navTick = 0,
   onOpenReportCard,
   onOpenFeeReceipt,
   onBack,
@@ -201,7 +203,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setMode(resolved);
     setMsg('');
     setErr('');
-  }, [initialMode, initialPrintMode]);
+  }, [initialMode, initialPrintMode, navTick]);
 
   const sectionsFor = (cId: number | string) =>
     (masters?.sections || []).filter((s: any) => s.classId === Number(cId));
@@ -2449,18 +2451,21 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       )}
 
       {/* ==================== PRINTABLE ADMISSION FORM ==================== */}
-      {mode === 'admission_form_print' && selectedStudent && (
+      {mode === 'admission_form_print' && (
+        selectedStudent ? (
         <div className="space-y-3">
           <div className="no-print flex justify-between items-center">
-            <button onClick={() => setMode('profile')} className="text-xs font-semibold text-[#0B1F3A] hover:underline">← Back to Profile</button>
+            <button type="button" onClick={() => setMode('profile')} className="text-xs font-semibold text-[#0B1F3A] hover:underline">← Back to Profile</button>
             <div className="flex flex-wrap gap-2">
               <button
+                type="button"
                 onClick={() => openPrintPreview({ title: `Admission Form — ${selectedStudent.name}`, landscape: false, suggestedFileName: `Admission_Form_${selectedStudent.studentCode}.pdf` })}
                 className="px-3.5 py-2 bg-[#C89B3C] text-[#0B1F3A] text-xs font-bold rounded-lg flex items-center gap-1.5"
               >
                 <Eye className="w-3.5 h-3.5" /> Print Preview
               </button>
               <button
+                type="button"
                 onClick={() => exportPrintPdf({ suggestedFileName: `Admission_Form_${selectedStudent.studentCode}.pdf` })}
                 className="px-4 py-2 bg-[#0B1F3A] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5"
               >
@@ -2504,14 +2509,23 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             </div>
           </div>
         </div>
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
+            <p className="text-xs text-slate-600">Select a student from Profile or Student Directory first to print their Admission Form.</p>
+            <button type="button" onClick={() => setMode('profile')} className="px-4 py-1.5 bg-[#0B1F3A] text-white text-xs font-semibold rounded-lg">
+              Go to Student Profile
+            </button>
+          </div>
+        )
       )}
 
       {/* ==================== PRINTABLE TRANSFER CERTIFICATE ==================== */}
-      {mode === 'tc_print' && selectedStudent && (
+      {mode === 'tc_print' && (
+        selectedStudent ? (
         <div className="space-y-3">
           <div className="no-print flex justify-between items-center">
             <div className="flex items-center gap-2">
-              <button onClick={() => setMode('profile')} className="text-xs font-semibold text-[#0B1F3A] hover:underline">← Back to Profile</button>
+              <button type="button" onClick={() => setMode('profile')} className="text-xs font-semibold text-[#0B1F3A] hover:underline">← Back to Profile</button>
               <select
                 value={selectedStudent.id}
                 onChange={(e) => {
@@ -2527,13 +2541,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             </div>
             <div className="flex flex-wrap gap-2">
               <button
+                type="button"
                 onClick={() => openPrintPreview({ title: `Transfer Certificate — ${selectedStudent.name}`, landscape: false, suggestedFileName: `TC_${selectedStudent.studentCode}.pdf` })}
                 className="px-3.5 py-2 bg-[#C89B3C] text-[#0B1F3A] text-xs font-bold rounded-lg flex items-center gap-1.5 hover:bg-[#DCB860]"
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>Print Preview</span>
               </button>
-              <button onClick={() => exportPrintPdf({ suggestedFileName: `TC_${selectedStudent.studentCode}.pdf` })} className="px-4 py-2 bg-[#0B1F3A] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5">
+              <button type="button" onClick={() => exportPrintPdf({ suggestedFileName: `TC_${selectedStudent.studentCode}.pdf` })} className="px-4 py-2 bg-[#0B1F3A] text-white text-xs font-semibold rounded-lg flex items-center gap-1.5">
                 <Printer className="w-3.5 h-3.5" />
                 <span>Print / Export TC PDF</span>
               </button>
@@ -2577,6 +2592,19 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             </div>
           </div>
         </div>
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-3">
+            <p className="text-xs text-slate-600">No active student found for the selected filter. Pick a student from Profile or Directory to generate a Transfer Certificate.</p>
+            <div className="flex items-center justify-center gap-2">
+              <button type="button" onClick={() => { setClassId(''); setSectionId(''); setStatusFilter(''); }} className="px-4 py-1.5 border border-slate-300 text-[#0B1F3A] text-xs font-semibold rounded-lg hover:bg-slate-50">
+                Show All Students
+              </button>
+              <button type="button" onClick={() => setMode('profile')} className="px-4 py-1.5 bg-[#0B1F3A] text-white text-xs font-semibold rounded-lg">
+                Back to Profile
+              </button>
+            </div>
+          </div>
+        )
       )}
     </div>
   );

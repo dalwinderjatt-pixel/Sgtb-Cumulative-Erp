@@ -1,10 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Award, CheckCircle, Download, Eye, Lock, Printer, ShieldCheck, Unlock } from 'lucide-react';
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  Award,
+  CheckCircle,
+  Download,
+  Eye,
+  Lock,
+  Minus,
+  Printer,
+  ShieldCheck,
+  TrendingUp,
+  Unlock,
+} from 'lucide-react';
+import { getExamScopeLabel, shortExamCodeLabel } from '../../shared/config/exams';
 import { DEFAULT_PRINCIPAL_PORTAL_OPTIONS } from '../../shared/config/modules';
 import { AuthUser } from '../../shared/types/erp';
 import { erpRpc, onDataChanged } from '../services/apiClient';
 import { exportPrintPdf, exportRowsToExcel, openPrintPreview } from '../utils/excel';
-import { HorizontalBarList } from './Charts';
+import { HorizontalBarList, PerformanceTrendChart } from './Charts';
 import { SchoolCrest } from './SchoolCrest';
 import principalAvatar from '../assets/images/principal_avatar_1798351863695.jpg';
 
@@ -12,6 +26,8 @@ interface PrincipalDashboardProps {
   masters: any;
   sessionId: number;
   currentUser: AuthUser;
+  initialTab?: 'overview' | 'approvals' | 'teachers' | 'report';
+  navTick?: number;
   onRefreshMasters: () => void;
   onOpenStudentProgress: (studentId: number) => void;
 }
@@ -20,6 +36,8 @@ export const PrincipalDashboardView: React.FC<PrincipalDashboardProps> = ({
   masters,
   sessionId,
   currentUser,
+  initialTab = 'overview',
+  navTick = 0,
   onRefreshMasters,
   onOpenStudentProgress,
 }) => {
@@ -29,9 +47,13 @@ export const PrincipalDashboardView: React.FC<PrincipalDashboardProps> = ({
   const [dash, setDash] = useState<any>(null);
   const [analysis, setAnalysis] = useState<any>(null);
   const [eligibility, setEligibility] = useState<any[]>([]);
-  const [activeTab, setActiveTab] = useState<'overview' | 'approvals' | 'teachers' | 'report'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'approvals' | 'teachers' | 'report'>(initialTab);
   const [msg, setMsg] = useState('');
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab, navTick]);
 
   const portalOpts = {
     ...DEFAULT_PRINCIPAL_PORTAL_OPTIONS,
@@ -127,6 +149,9 @@ export const PrincipalDashboardView: React.FC<PrincipalDashboardProps> = ({
             {(masters?.exams || []).map((ex: any) => (
               <option key={ex.id} value={ex.id}>
                 Exam: {ex.name}
+                {ex.applicableClasses && ex.applicableClasses !== 'ALL'
+                  ? ` (${getExamScopeLabel(ex.applicableClasses)})`
+                  : ''}
               </option>
             ))}
           </select>
@@ -221,6 +246,63 @@ export const PrincipalDashboardView: React.FC<PrincipalDashboardProps> = ({
 
       {activeTab === 'overview' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {(() => {
+            const trendSeries: any[] = dash?.schoolPerformanceTrend || [];
+            const summary = dash?.schoolPerformanceSummary || null;
+            const status = summary?.trendStatus || 'insufficient';
+            const delta = summary?.deltaAvgPct;
+            const isUp = status === 'increased';
+            const isDown = status === 'decreased';
+            const VerdictIcon = isUp ? ArrowUpRight : isDown ? ArrowDownRight : status === 'unchanged' ? Minus : TrendingUp;
+            const verdictCls = isUp
+              ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+              : isDown
+                ? 'text-red-800 bg-red-50 border-red-200'
+                : status === 'unchanged'
+                  ? 'text-slate-700 bg-slate-50 border-slate-200'
+                  : 'text-amber-900 bg-amber-50/70 border-amber-200';
+            const verdictText = isUp
+              ? `Increased (+${Number(delta || 0).toFixed(1)}%) vs ${summary.previousExamName}`
+              : isDown
+                ? `Decreased (${Number(delta || 0).toFixed(1)}%) vs ${summary.previousExamName}`
+                : status === 'unchanged'
+                  ? `Unchanged (0.0%) vs ${summary.previousExamName}`
+                  : summary?.conductedExamsCount === 1
+                    ? `Baseline: ${summary.latestExamName} (${Number(summary.latestAvgPct || 0).toFixed(1)}%)`
+                    : 'Pending exam marks';
+
+            return (
+              <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[#0B1F3A] flex items-center gap-1.5">
+                      <TrendingUp className="w-4 h-4 text-[#1D74E4]" />
+                      <span>Whole-School Academic Performance Trend</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Class 10 &amp; 12: UT-I, Half Yearly, Preboard I (80 Th + 20 Pr), Preboard II (80 Th + 20 Pr) · All other classes: UT-I, Half Yearly, UT-II, Annual
+                    </p>
+                  </div>
+                  <div className={`px-3 py-1.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 font-mono tabular-nums ${verdictCls}`}>
+                    <VerdictIcon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{verdictText}</span>
+                  </div>
+                </div>
+                <PerformanceTrendChart
+                  height={220}
+                  data={trendSeries.map((pt: any) => ({
+                    label: pt.examName,
+                    subLabel: shortExamCodeLabel(pt.examCode || ''),
+                    averagePct: pt.averagePct,
+                    passPct: pt.passPct,
+                    diffFromPrev: pt.diffFromPrev,
+                    studentsCount: pt.studentsCount,
+                  }))}
+                  emptyText="No examination marks entered yet for school-wide trend analysis."
+                />
+              </div>
+            );
+          })()}
           <div className="bg-white border border-slate-200 rounded-xl p-5">
             <h3 className="text-sm font-bold text-[#0B1F3A] mb-3">Class-wise Examination Performance</h3>
             <div className="overflow-x-auto">
@@ -335,7 +417,7 @@ export const PrincipalDashboardView: React.FC<PrincipalDashboardProps> = ({
                   <div>
                     <p className="text-sm font-bold text-slate-900">{ex.name}</p>
                     <p className="text-xs text-slate-500">
-                      Weightage: {ex.weightage}% · Status:{' '}
+                      Classes: <span className="font-semibold text-slate-700">{getExamScopeLabel(ex.applicableClasses)}</span> · Weightage: {ex.weightage}% · Status:{' '}
                       <span className="font-semibold text-slate-800">
                         {ex.isApproved ? `Approved by ${ex.approvedBy}` : ex.isLocked ? 'Locked' : 'Unlocked / Open'}
                       </span>

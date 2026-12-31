@@ -315,3 +315,125 @@
     white-space: normal !important;
   }
 }
+
+/* Classwise Blank Marks Slip — Full A4 Portrait Page Fit */
+.blank-slip-a4-page {
+  width: 100%;
+  max-width: 210mm;
+  margin: 0 auto;
+  background: #ffffff;
+  color: #000000;
+  box-sizing: border-box;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.blank-slip-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+
+.blank-slip-table col.slip-col-roll {
+  width: 8%;
+}
+
+.blank-slip-table col.slip-col-name {
+  width: 28%;
+}
+
+.blank-slip-table col.slip-col-marks {
+  width: 14%;
+}
+
+.blank-slip-table th,
+.blank-slip-table td {
+  border: 1px solid #000000;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.blank-slip-sign-row {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.erp-print-preview-mode .blank-slip-a4-page {
+  width: 100% !important;
+  max-width: none !important;
+  min-height: 277mm;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  box-shadow: none !important;
+  margin: 0 !important;
+}
+
+.erp-print-preview-mode .blank-slip-table-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: visible !important;
+}
+
+.erp-print-preview-mode .blank-slip-table {
+  flex: 1 1 auto;
+  height: 100%;
+}
+
+@media print {
+  .blank-slip-a4-page {
+    width: 100% !important;
+    max-width: none !important;
+    height: 274mm !important;
+    min-height: 274mm !important;
+    margin: 0 !important;
+    padding: 3.5mm 4mm !important;
+    box-shadow: none !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: space-between !important;
+    overflow: hidden !important;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  .blank-slip-a4-page.blank-slip-page-break {
+    page-break-after: always;
+    break-after: page;
+  }
+
+  .blank-slip-table-wrap {
+    flex: 1 1 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  .blank-slip-table {
+    flex: 1 1 auto !important;
+    height: 100% !important;
+    width: 100% !important;
+  }
+
+  .blank-slip-table thead th {
+    padding: 2.5px 3px !important;
+    font-size: 9.5px !important;
+    line-height: 1.15 !important;
+  }
+
+  .blank-slip-table tbody td {
+    padding: 1px 4px !important;
+    font-size: 10px !important;
+    line-height: 1.2 !important;
+    height: auto !important;
+  }
+}
+

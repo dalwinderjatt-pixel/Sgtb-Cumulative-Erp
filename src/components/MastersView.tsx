@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, Download, Edit2, Eye, EyeOff, Plus, Power, RotateCcw, Save, Shield, SlidersHorizontal, Trash2, Upload, X } from 'lucide-react';
 import {
+  filterExamsForClass,
+  getExamScopeLabel,
+  isPreboardExam,
+  resolveExamApplicableScope,
+} from '../../shared/config/exams';
+import {
   AppModuleConfig,
   createDefaultModuleConfig,
   ERP_MODULES,
@@ -10,11 +16,13 @@ import {
 } from '../../shared/config/modules';
 import { AuthUser } from '../../shared/types/erp';
 import { erpRpc } from '../services/apiClient';
+import { optimizeImageDataUrl } from '../utils/imageOptimize';
 
 interface MastersViewProps {
   masters: any;
   sessionId: number;
   currentUser?: AuthUser | null;
+  navTick?: number;
   initialTab?:
     | 'profile'
     | 'sessions'
@@ -30,7 +38,7 @@ interface MastersViewProps {
   onRefresh: () => void;
 }
 
-export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, currentUser, initialTab = 'profile', onRefresh }) => {
+export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, currentUser, navTick = 0, initialTab = 'profile', onRefresh }) => {
   const [tab, setTab] = useState<
     | 'profile'
     | 'sessions'
@@ -47,7 +55,7 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
 
   useEffect(() => {
     setTab(initialTab);
-  }, [initialTab]);
+  }, [initialTab, navTick]);
 
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -169,7 +177,7 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
     labType: 'none',
     isOptional: 0,
   });
-  const [newExam, setNewExam] = useState({ name: '', code: '', examDate: '2026-12-20', maxMarks: 80, passingMarks: 27, weightage: 0, sortOrder: 5 });
+  const [newExam, setNewExam] = useState({ name: '', code: '', examDate: '2026-12-20', maxMarks: 80, passingMarks: 27, weightage: 0, sortOrder: 7, applicableClasses: 'ALL' });
   const [editingClass, setEditingClass] = useState<any | null>(null);
   const [editingSection, setEditingSection] = useState<any | null>(null);
   const [editingTeacher, setEditingTeacher] = useState<any | null>(null);
@@ -181,7 +189,17 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
   const [schemeClassId, setSchemeClassId] = useState<number>(masters?.classes?.[12]?.id || masters?.classes?.[0]?.id || 1);
   const [copyFromClassId, setCopyFromClassId] = useState<number>(masters?.classes?.[0]?.id || 1);
   const [schemeMatrix, setSchemeMatrix] = useState<
-    Record<string, { maxMarks: number; passingMarks: number; isApplicable: boolean; isCustom: boolean }>
+    Record<
+      string,
+      {
+        maxMarks: number;
+        passingMarks: number;
+        theoryMaxMarks?: number;
+        practicalMaxMarks?: number;
+        isApplicable: boolean;
+        isCustom: boolean;
+      }
+    >
   >({});
   const [allocTotalsDraft, setAllocTotalsDraft] = useState<Record<number, { maxMarks: number; passingMarks: number }>>({});
 
@@ -205,10 +223,21 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
 
   useEffect(() => {
     const classAllocs = (masters?.allocations || []).filter((a: any) => a.classId === schemeClassId && a.isActive);
-    const activeExams = (masters?.exams || []).filter((e: any) => e.isActive);
+    const schemeClassObj = (masters?.classes || []).find((c: any) => c.id === schemeClassId);
+    const activeExams = filterExamsForClass((masters?.exams || []).filter((e: any) => e.isActive), schemeClassObj);
     const cfgList = masters?.examSubjectConfigs || [];
 
-    const nextMatrix: Record<string, { maxMarks: number; passingMarks: number; isApplicable: boolean; isCustom: boolean }> = {};
+    const nextMatrix: Record<
+      string,
+      {
+        maxMarks: number;
+        passingMarks: number;
+        theoryMaxMarks?: number;
+        practicalMaxMarks?: number;
+        isApplicable: boolean;
+        isCustom: boolean;
+      }
+    > = {};
     const nextTotals: Record<number, { maxMarks: number; passingMarks: number }> = {};
 
     for (const alloc of classAllocs) {
@@ -217,18 +246,30 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
         passingMarks: Number(alloc.passingMarks ?? 33),
       };
       for (const ex of activeExams) {
+        const isPb = isPreboardExam(ex);
         const custom = cfgList.find(
           (c: any) => c.classId === schemeClassId && c.subjectId === alloc.subjectId && c.examId === ex.id
         );
         if (custom) {
+          const cMax = Number(custom.maxMarks);
+          const defTh = cMax === 100 ? 80 : Math.round(cMax * 0.8);
+          const thMax =
+            custom.theoryMaxMarks !== null && custom.theoryMaxMarks !== undefined
+              ? Number(custom.theoryMaxMarks)
+              : defTh;
+          const prMax =
+            custom.practicalMaxMarks !== null && custom.practicalMaxMarks !== undefined
+              ? Number(custom.practicalMaxMarks)
+              : Math.max(0, cMax - thMax);
           nextMatrix[`${alloc.subjectId}-${ex.id}`] = {
-            maxMarks: Number(custom.maxMarks),
+            maxMarks: cMax,
             passingMarks: Number(custom.passingMarks),
+            ...(isPb ? { theoryMaxMarks: thMax, practicalMaxMarks: prMax } : {}),
             isApplicable: Boolean(custom.isApplicable),
             isCustom: true,
           };
         } else {
-          const baseExMax = Number(ex.maxMarks ?? 100);
+          const baseExMax = Number((ex as any).maxMarks ?? 100);
           const defMax =
             baseExMax < 100
               ? alloc.maxMarks === 50
@@ -236,12 +277,15 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                 : baseExMax
               : Number(alloc.maxMarks ?? baseExMax);
           const defPass =
-            alloc.maxMarks !== 50 && defMax === baseExMax && ex.passingMarks !== undefined
-              ? Number(ex.passingMarks)
+            alloc.maxMarks !== 50 && defMax === baseExMax && (ex as any).passingMarks !== undefined
+              ? Number((ex as any).passingMarks)
               : Math.max(1, Math.round(defMax * 0.33));
+          const defTh = defMax === 100 ? 80 : Math.round(defMax * 0.8);
+          const defPr = Math.max(0, defMax - defTh);
           nextMatrix[`${alloc.subjectId}-${ex.id}`] = {
             maxMarks: defMax,
             passingMarks: defPass,
+            ...(isPb ? { theoryMaxMarks: defTh, practicalMaxMarks: defPr } : {}),
             isApplicable: true,
             isCustom: false,
           };
@@ -306,7 +350,8 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
     setErr('');
     try {
       const classAllocs = (masters?.allocations || []).filter((a: any) => a.classId === schemeClassId && a.isActive);
-      const activeExams = (masters?.exams || []).filter((e: any) => e.isActive);
+      const schemeClassObj = (masters?.classes || []).find((c: any) => c.id === schemeClassId);
+      const activeExams: any[] = filterExamsForClass((masters?.exams || []).filter((e: any) => e.isActive), schemeClassObj);
 
       // 1. Update consolidated total max/pass marks on any changed class_subject_allocations
       for (const alloc of classAllocs) {
@@ -327,16 +372,37 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
       }
 
       // 2. Save all per-exam subject overrides for this class
-      const entries: Array<{ subjectId: number; examId: number; maxMarks: number; passingMarks: number; isApplicable: boolean }> = [];
+      const entries: Array<{
+        subjectId: number;
+        examId: number;
+        maxMarks: number;
+        passingMarks: number;
+        theoryMaxMarks?: number | null;
+        practicalMaxMarks?: number | null;
+        isApplicable: boolean;
+      }> = [];
       for (const alloc of classAllocs) {
         for (const ex of activeExams) {
           const cell = schemeMatrix[`${alloc.subjectId}-${ex.id}`];
           if (!cell) continue;
+          const isPb = isPreboardExam(ex);
           entries.push({
             subjectId: alloc.subjectId,
             examId: ex.id,
             maxMarks: Number(cell.maxMarks),
             passingMarks: Number(cell.passingMarks),
+            ...(isPb
+              ? {
+                  theoryMaxMarks: Number(cell.theoryMaxMarks ?? (cell.maxMarks === 100 ? 80 : Math.round(cell.maxMarks * 0.8))),
+                  practicalMaxMarks: Number(
+                    cell.practicalMaxMarks ??
+                      Math.max(
+                        0,
+                        cell.maxMarks - (cell.theoryMaxMarks ?? (cell.maxMarks === 100 ? 80 : Math.round(cell.maxMarks * 0.8)))
+                      )
+                  ),
+                }
+              : {}),
             isApplicable: cell.isApplicable,
           });
         }
@@ -362,8 +428,10 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => {
-      setProfile((p: any) => ({ ...p, [field]: String(reader.result || '') }));
+    reader.onload = async () => {
+      const rawDataUrl = String(reader.result || '');
+      const optimized = await optimizeImageDataUrl(rawDataUrl, field);
+      setProfile((p: any) => ({ ...p, [field]: optimized }));
     };
     reader.readAsDataURL(file);
   };
@@ -1422,9 +1490,17 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
       {/* 5. Exam Types, Weightages & Class/Subject Marking Scheme */}
       {tab === 'exams' && (() => {
         const classAllocs = (masters?.allocations || []).filter((a: any) => a.classId === schemeClassId && a.isActive);
-        const activeExams = (masters?.exams || []).filter((e: any) => e.isActive);
-        const selectedClassName = masters?.classes?.find((c: any) => c.id === schemeClassId)?.name || '';
+        const schemeClassObj = masters?.classes?.find((c: any) => c.id === schemeClassId);
+        const activeExams = filterExamsForClass((masters?.exams || []).filter((e: any) => e.isActive), schemeClassObj);
+        const selectedClassName = schemeClassObj?.name || '';
         const customRulesCount = (masters?.examSubjectConfigs || []).filter((c: any) => c.classId === schemeClassId).length;
+        const allActiveExams = (masters?.exams || []).filter((e: any) => e.isActive);
+        const regularWeightSum = allActiveExams
+          .filter((e: any) => resolveExamApplicableScope(e) !== 'BOARD_10_12')
+          .reduce((s: number, e: any) => s + Number(e.weightage || 0), 0);
+        const boardWeightSum = allActiveExams
+          .filter((e: any) => resolveExamApplicableScope(e) !== 'NON_BOARD')
+          .reduce((s: number, e: any) => s + Number(e.weightage || 0), 0);
 
         return (
           <div className="space-y-5">
@@ -1434,32 +1510,41 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                 <div>
                   <h3 className="text-base font-bold text-[#0B1F3A]">Exam Types & Global Default Marks</h3>
                   <p className="text-xs text-slate-500">
-                    Standard: UT-I (Max 20, 10%), Half Yearly (Max 80, 40%), UT-II (Max 20, 10%), Annual (Max 80, 40%). Click Edit on any row or apply standard defaults below.
+                    Classes Nur–IX &amp; XI: UT-I (20, 10%), Half Yearly (80, 40%), UT-II (20, 10%), Annual (80, 40%). Classes 10 &amp; 12: UT-I (20, 10%), Half Yearly (80, 40%), Preboard I (80 Th + 20 Pr = 100, 10%), Preboard II (80 Th + 20 Pr = 100, 40%).
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() =>
                       runAction(
                         'exams:applyStandardDefaults',
                         { sessionId },
-                        'Standard exam max marks applied: UT-I (20), Half Yearly (80), UT-II (20), Annual (80).'
+                        'Standard exam max marks applied: UT-I (20), Half Yearly (80), UT-II (20), Annual (80), Preboard I (80 Th + 20 Pr = 100), Preboard II (80 Th + 20 Pr = 100).'
                       )
                     }
                     className="px-3.5 py-2 bg-[#E0B145] hover:bg-[#F4C44E] text-[#0B1F3A] text-xs font-bold rounded-lg shadow-xs transition-colors"
                   >
-                    Set Default: UT (20) / HY (80) / Annual (80)
+                    Set Standard Exam Defaults
                   </button>
                   <span className="text-xs font-mono tabular-nums font-bold text-[#0B1F3A] bg-slate-100 px-3 py-1.5 rounded-lg">
-                    Active Weightage: {(masters?.exams || []).filter((e: any) => e.isActive).reduce((s: number, e: any) => s + Number(e.weightage), 0)}%
+                    Nur–IX &amp; XI: {regularWeightSum}% · Class 10 &amp; 12: {boardWeightSum}%
                   </span>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-7 gap-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-8 gap-2 text-xs">
                 <input placeholder="Exam Name" value={newExam.name} onChange={(e) => setNewExam({ ...newExam, name: e.target.value })} className="px-2.5 py-2 border border-slate-300 rounded-lg" />
                 <input placeholder="Code (e.g. UT3)" value={newExam.code} onChange={(e) => setNewExam({ ...newExam, code: e.target.value })} className="px-2.5 py-2 border border-slate-300 rounded-lg" />
+                <select
+                  value={newExam.applicableClasses}
+                  onChange={(e) => setNewExam({ ...newExam, applicableClasses: e.target.value })}
+                  className="px-2 py-2 border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="ALL">All Classes</option>
+                  <option value="NON_BOARD">Nur–IX &amp; XI</option>
+                  <option value="BOARD_10_12">Class 10 &amp; 12</option>
+                </select>
                 <input type="date" value={newExam.examDate} onChange={(e) => setNewExam({ ...newExam, examDate: e.target.value })} className="px-2.5 py-2 border border-slate-300 rounded-lg" />
                 <input type="number" placeholder="Max Marks" value={newExam.maxMarks} onChange={(e) => setNewExam({ ...newExam, maxMarks: Number(e.target.value) })} className="px-2.5 py-2 border border-slate-300 rounded-lg" />
                 <input type="number" placeholder="Pass Marks" value={newExam.passingMarks} onChange={(e) => setNewExam({ ...newExam, passingMarks: Number(e.target.value) })} className="px-2.5 py-2 border border-slate-300 rounded-lg" />
@@ -1473,6 +1558,7 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                     <tr>
                       <th className="py-2 px-3 text-left">Exam</th>
                       <th className="py-2 px-3 text-left">Code</th>
+                      <th className="py-2 px-3 text-left">Applicable Classes</th>
                       <th className="py-2 px-3 text-left">Date</th>
                       <th className="py-2 px-3 text-right">Max Marks</th>
                       <th className="py-2 px-3 text-right">Pass Marks</th>
@@ -1483,6 +1569,7 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                   <tbody className="divide-y divide-slate-100">
                     {(masters?.exams || []).map((ex: any) => {
                       const isEd = editingExam?.id === ex.id;
+                      const scope = resolveExamApplicableScope(isEd ? editingExam : ex);
                       return (
                         <tr key={ex.id} className={isEd ? 'bg-amber-50/40' : ''}>
                           <td className="py-2 px-3 font-semibold">
@@ -1505,6 +1592,31 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                               />
                             ) : (
                               ex.code
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            {isEd ? (
+                              <select
+                                value={scope}
+                                onChange={(e) => setEditingExam({ ...editingExam, applicableClasses: e.target.value })}
+                                className="px-2 py-1 border border-slate-300 rounded bg-white text-xs"
+                              >
+                                <option value="ALL">All Classes</option>
+                                <option value="NON_BOARD">Classes Nur–IX &amp; XI</option>
+                                <option value="BOARD_10_12">Class 10 &amp; 12 Only</option>
+                              </select>
+                            ) : (
+                              <span
+                                className={`text-[11px] font-semibold ${
+                                  scope === 'BOARD_10_12'
+                                    ? 'text-[#0B4EA2]'
+                                    : scope === 'NON_BOARD'
+                                    ? 'text-slate-700'
+                                    : 'text-emerald-700'
+                                }`}
+                              >
+                                {getExamScopeLabel(scope)}
+                              </span>
                             )}
                           </td>
                           <td className="py-2 px-3 font-mono">
@@ -1609,7 +1721,7 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                   <div>
                     <h3 className="text-base font-bold text-[#0B1F3A]">Class-wise & Subject-wise Exam Marking Scheme</h3>
                     <p className="text-xs text-slate-500">
-                      Set custom Max Marks, Pass Marks, or Exam Applicability per class and subject (e.g., Science/IT practical 70+30, GK 50, or Nursery Oral 20/50). Unedited cells inherit global defaults.
+                      Set custom Max Marks, Pass Marks, or Exam Applicability per class and subject (for Class 10 &amp; 12 Preboard I &amp; II, set custom <strong>Th</strong> Theory + <strong>Pr</strong> Practical/IA max marks such as 70+30, 80+20, or 50+50). Unedited cells inherit global defaults.
                     </p>
                   </div>
                 </div>
@@ -1705,12 +1817,21 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                           <div>Consolidated Total</div>
                           <div className="text-[10px] font-normal text-slate-200">Max / Pass</div>
                         </th>
-                        {activeExams.map((ex: any) => (
-                          <th key={ex.id} className="py-2 px-2 text-center border border-slate-500 bg-[#0E274A]">
-                            <div>{ex.name}</div>
-                            <div className="text-[10px] font-normal text-slate-200">Default: {ex.maxMarks} / Pass {ex.passingMarks}</div>
-                          </th>
-                        ))}
+                        {activeExams.map((ex: any) => {
+                          const isPb = isPreboardExam(ex);
+                          const defTh = Number(ex.maxMarks) === 100 ? 80 : Math.round(Number(ex.maxMarks || 100) * 0.8);
+                          const defPr = Math.max(0, Number(ex.maxMarks || 100) - defTh);
+                          return (
+                            <th key={ex.id} className="py-2 px-2 text-center border border-slate-500 bg-[#0E274A]">
+                              <div>{ex.name}</div>
+                              <div className="text-[10px] font-normal text-slate-200">
+                                {isPb
+                                  ? `Default: ${defTh} Th + ${defPr} Pr = ${ex.maxMarks} / Pass ${ex.passingMarks}`
+                                  : `Default: ${ex.maxMarks} / Pass ${ex.passingMarks}`}
+                              </div>
+                            </th>
+                          );
+                        })}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200">
@@ -1760,12 +1881,18 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                             </td>
                             {activeExams.map((ex: any) => {
                               const key = `${alloc.subjectId}-${ex.id}`;
+                              const isPb = isPreboardExam(ex);
+                              const fallbackTh = Number(ex.maxMarks) === 100 ? 80 : Math.round(Number(ex.maxMarks || 100) * 0.8);
+                              const fallbackPr = Math.max(0, Number(ex.maxMarks || 100) - fallbackTh);
                               const cell = schemeMatrix[key] || {
                                 maxMarks: ex.maxMarks,
                                 passingMarks: ex.passingMarks,
+                                ...(isPb ? { theoryMaxMarks: fallbackTh, practicalMaxMarks: fallbackPr } : {}),
                                 isApplicable: true,
                                 isCustom: false,
                               };
+                              const thVal = Number(cell.theoryMaxMarks ?? fallbackTh);
+                              const prVal = Number(cell.practicalMaxMarks ?? fallbackPr);
                               return (
                                 <td
                                   key={key}
@@ -1778,7 +1905,62 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                                   }`}
                                 >
                                   <div className="flex flex-col items-center gap-1">
+                                    {isPb && (
+                                      <div className="flex items-center gap-1 text-[10px] text-slate-600 font-semibold">
+                                        <span>Th</span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          title={`${alloc.subjectName} — ${ex.name} Theory Max Marks`}
+                                          disabled={!cell.isApplicable}
+                                          value={thVal}
+                                          onChange={(e) => {
+                                            const nextTh = Math.max(0, Number(e.target.value));
+                                            const nextMax = nextTh + prVal;
+                                            const autoPass = nextMax === 100 ? 33 : Math.max(1, Math.round(nextMax * 0.33));
+                                            setSchemeMatrix((prev) => ({
+                                              ...prev,
+                                              [key]: {
+                                                ...cell,
+                                                theoryMaxMarks: nextTh,
+                                                practicalMaxMarks: prVal,
+                                                maxMarks: nextMax,
+                                                passingMarks: autoPass,
+                                                isCustom: true,
+                                              },
+                                            }));
+                                          }}
+                                          className="w-12 px-1 py-0.5 border border-indigo-300 rounded text-right font-mono tabular-nums text-[11px] bg-white disabled:opacity-40"
+                                        />
+                                        <span>+ Pr</span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          title={`${alloc.subjectName} — ${ex.name} Practical/IA Max Marks`}
+                                          disabled={!cell.isApplicable}
+                                          value={prVal}
+                                          onChange={(e) => {
+                                            const nextPr = Math.max(0, Number(e.target.value));
+                                            const nextMax = thVal + nextPr;
+                                            const autoPass = nextMax === 100 ? 33 : Math.max(1, Math.round(nextMax * 0.33));
+                                            setSchemeMatrix((prev) => ({
+                                              ...prev,
+                                              [key]: {
+                                                ...cell,
+                                                theoryMaxMarks: thVal,
+                                                practicalMaxMarks: nextPr,
+                                                maxMarks: nextMax,
+                                                passingMarks: autoPass,
+                                                isCustom: true,
+                                              },
+                                            }));
+                                          }}
+                                          className="w-11 px-1 py-0.5 border border-emerald-300 rounded text-right font-mono tabular-nums text-[11px] bg-white disabled:opacity-40"
+                                        />
+                                      </div>
+                                    )}
                                     <div className="flex items-center gap-1">
+                                      {isPb && <span className="text-[10px] text-slate-500 font-semibold">Max</span>}
                                       <input
                                         type="number"
                                         title={`${alloc.subjectName} — ${ex.name} Max Marks`}
@@ -1787,12 +1969,14 @@ export const MastersView: React.FC<MastersViewProps> = ({ masters, sessionId, cu
                                         onChange={(e) => {
                                           const maxVal = Number(e.target.value);
                                           const autoPass = maxVal === 80 ? 27 : maxVal === 20 ? 7 : Math.max(1, Math.round(maxVal * 0.33));
+                                          const nextTh = isPb ? Math.max(0, maxVal - prVal) : undefined;
                                           setSchemeMatrix((prev) => ({
                                             ...prev,
                                             [key]: {
                                               ...cell,
                                               maxMarks: maxVal,
                                               passingMarks: autoPass,
+                                              ...(isPb ? { theoryMaxMarks: nextTh, practicalMaxMarks: prVal } : {}),
                                               isCustom: true,
                                             },
                                           }));

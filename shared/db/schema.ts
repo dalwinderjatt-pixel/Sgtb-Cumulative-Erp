@@ -33,6 +33,7 @@ export function initializeDatabase(customBaseDir?: string): DatabaseContext {
   const existingDbFile = fs.existsSync(paths.databaseFile);
 
   const db = new DatabaseSync(paths.databaseFile);
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
 
@@ -329,6 +330,7 @@ export function initializeDatabase(customBaseDir?: string): DatabaseContext {
       passing_marks REAL NOT NULL DEFAULT 33,
       weightage REAL NOT NULL DEFAULT 10,
       sort_order INTEGER NOT NULL DEFAULT 1,
+      applicable_classes TEXT NOT NULL DEFAULT 'ALL',
       is_locked INTEGER NOT NULL DEFAULT 0,
       is_approved INTEGER NOT NULL DEFAULT 0,
       approved_by TEXT DEFAULT NULL,
@@ -345,6 +347,8 @@ export function initializeDatabase(customBaseDir?: string): DatabaseContext {
       subject_id INTEGER NOT NULL,
       max_marks REAL NOT NULL DEFAULT 100,
       passing_marks REAL NOT NULL DEFAULT 33,
+      theory_max_marks REAL DEFAULT NULL,
+      practical_max_marks REAL DEFAULT NULL,
       is_applicable INTEGER NOT NULL DEFAULT 1,
       UNIQUE(session_id, exam_id, class_id, subject_id),
       FOREIGN KEY(exam_id) REFERENCES exam_types(id),
@@ -372,6 +376,8 @@ export function initializeDatabase(customBaseDir?: string): DatabaseContext {
       student_id INTEGER NOT NULL,
       max_marks REAL NOT NULL,
       marks_obtained REAL DEFAULT NULL,
+      theory_marks REAL DEFAULT NULL,
+      practical_marks REAL DEFAULT NULL,
       result_code TEXT NOT NULL DEFAULT 'NUMERIC',
       remarks TEXT NOT NULL DEFAULT '',
       is_locked INTEGER NOT NULL DEFAULT 0,
@@ -644,6 +650,166 @@ export function initializeDatabase(customBaseDir?: string): DatabaseContext {
     db.prepare(
       'INSERT OR REPLACE INTO schema_migrations (version, notes) VALUES (?, ?)'
     ).run(CURRENT_SCHEMA_VERSION, 'Initial SGTB Platinum School ERP complete schema');
+  }
+
+  // Idempotent column migration for exam_types.applicable_classes + Board Class (10 & 12) Preboard I & II
+  try {
+    const examCols = db.prepare('PRAGMA table_info(exam_types)').all() as Array<{ name: string }>;
+    if (!examCols.some((c) => c.name === 'applicable_classes')) {
+      db.exec("ALTER TABLE exam_types ADD COLUMN applicable_classes TEXT NOT NULL DEFAULT 'ALL';");
+    }
+
+    const escCols = db.prepare('PRAGMA table_info(exam_subject_config)').all() as Array<{ name: string }>;
+    if (!escCols.some((c) => c.name === 'theory_max_marks')) {
+      db.exec('ALTER TABLE exam_subject_config ADD COLUMN theory_max_marks REAL DEFAULT NULL;');
+    }
+    if (!escCols.some((c) => c.name === 'practical_max_marks')) {
+      db.exec('ALTER TABLE exam_subject_config ADD COLUMN practical_max_marks REAL DEFAULT NULL;');
+    }
+
+    const migratedRow = db
+      .prepare("SELECT setting_value_json FROM app_settings WHERE setting_key = 'board_exams_migrated_v1'")
+      .get() as { setting_value_json?: string } | undefined;
+
+    if (!migratedRow) {
+      const sessions = db.prepare('SELECT id, name FROM academic_sessions').all() as Array<{ id: number; name: string }>;
+      if (sessions.length > 0) {
+        for (const sess of sessions) {
+          const existingExams = db
+            .prepare('SELECT id, code, applicable_classes AS applicableClasses FROM exam_types WHERE session_id = ?')
+            .all(sess.id) as Array<{ id: number; code: string; applicableClasses: string }>;
+          if (existingExams.length === 0) continue;
+
+          db.prepare(
+            "UPDATE exam_types SET applicable_classes = 'NON_BOARD' WHERE session_id = ? AND UPPER(code) IN ('UT2', 'ANN') AND applicable_classes = 'ALL'"
+          ).run(sess.id);
+
+          const hasPb1 = existingExams.some((e) => ['PB1', 'PREBOARD1'].includes(String(e.code || '').toUpperCase()));
+          const hasPb2 = existingExams.some((e) => ['PB2', 'PREBOARD2'].includes(String(e.code || '').toUpperCase()));
+          if (!hasPb1) {
+            db.prepare(
+              `INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, applicable_classes)
+               VALUES (?, 'Preboard I', 'PB1', '', 100, 33, 10, 6, 'BOARD_10_12')`
+            ).run(sess.id);
+          }
+          if (!hasPb2) {
+            db.prepare(
+              `INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, applicable_classes)
+               VALUES (?, 'Preboard II', 'PB2', '', 100, 33, 40, 7, 'BOARD_10_12')`
+            ).run(sess.id);
+          }
+        }
+        db.prepare(
+          `INSERT OR REPLACE INTO app_settings (setting_key, setting_value_json, updated_by, updated_at)
+           VALUES ('board_exams_migrated_v1', '{"done":true}', 'system', datetime('now'))`
+        ).run();
+      }
+    }
+
+    // v2 migration: Class 10 & 12 -> Practical replaces UT-I, Preboard I & II are 100 marks (33 pass)
+    const migratedV2Row = db
+      .prepare("SELECT setting_value_json FROM app_settings WHERE setting_key = 'board_exams_migrated_v2'")
+      .get() as { setting_value_json?: string } | undefined;
+
+    if (!migratedV2Row) {
+      const sessions = db.prepare('SELECT id, name FROM academic_sessions').all() as Array<{ id: number; name: string }>;
+      if (sessions.length > 0) {
+        for (const sess of sessions) {
+          const existingExams = db
+            .prepare('SELECT id, code, max_marks AS maxMarks, passing_marks AS passingMarks, applicable_classes AS applicableClasses FROM exam_types WHERE session_id = ?')
+            .all(sess.id) as Array<{ id: number; code: string; maxMarks: number; passingMarks: number; applicableClasses: string }>;
+          if (existingExams.length === 0) continue;
+
+          // Restrict UT-I, UT-II, Annual to non-board classes (Nur–IX & XI)
+          db.prepare(
+            "UPDATE exam_types SET applicable_classes = 'NON_BOARD' WHERE session_id = ? AND UPPER(code) IN ('UT1', 'UT2', 'ANN', 'ANNUAL') AND applicable_classes = 'ALL'"
+          ).run(sess.id);
+
+          // Ensure chronological sort order so Practical precedes Half Yearly for Class 10 & 12
+          db.prepare("UPDATE exam_types SET sort_order = 1 WHERE session_id = ? AND UPPER(code) = 'UT1'").run(sess.id);
+          db.prepare("UPDATE exam_types SET sort_order = 3 WHERE session_id = ? AND UPPER(code) = 'HY'").run(sess.id);
+          db.prepare("UPDATE exam_types SET sort_order = 4 WHERE session_id = ? AND UPPER(code) = 'UT2'").run(sess.id);
+          db.prepare("UPDATE exam_types SET sort_order = 5 WHERE session_id = ? AND UPPER(code) IN ('ANN', 'ANNUAL')").run(sess.id);
+          db.prepare("UPDATE exam_types SET sort_order = 6 WHERE session_id = ? AND UPPER(code) IN ('PB1', 'PREBOARD1')").run(sess.id);
+          db.prepare("UPDATE exam_types SET sort_order = 7 WHERE session_id = ? AND UPPER(code) IN ('PB2', 'PREBOARD2')").run(sess.id);
+
+          // Add Practical (20/7, 10%, sort 2, BOARD_10_12) if missing
+          const hasPrac = existingExams.some((e) => ['PRAC', 'PRACTICAL'].includes(String(e.code || '').toUpperCase()));
+          if (!hasPrac) {
+            db.prepare(
+              `INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, applicable_classes)
+               VALUES (?, 'Practical', 'PRAC', '', 20, 7, 10, 2, 'BOARD_10_12')`
+            ).run(sess.id);
+          }
+
+          // Upgrade Preboard I & II from default 80/27 to 100/33
+          const pbRows = db
+            .prepare("SELECT id, max_marks AS maxMarks, passing_marks AS passingMarks FROM exam_types WHERE session_id = ? AND UPPER(code) IN ('PB1', 'PB2', 'PREBOARD1', 'PREBOARD2')")
+            .all(sess.id) as Array<{ id: number; maxMarks: number; passingMarks: number }>;
+          for (const pb of pbRows) {
+            if (Number(pb.maxMarks) === 80 && Number(pb.passingMarks) === 27) {
+              db.prepare('UPDATE exam_types SET max_marks = 100, passing_marks = 33 WHERE id = ?').run(pb.id);
+              db.prepare(
+                'UPDATE marks_entries SET max_marks = 100, passing_marks = 33 WHERE session_id = ? AND exam_id = ? AND max_marks = 80'
+              ).run(sess.id, pb.id);
+            }
+          }
+        }
+        db.prepare(
+          `INSERT OR REPLACE INTO app_settings (setting_key, setting_value_json, updated_by, updated_at)
+           VALUES ('board_exams_migrated_v2', '{"done":true}', 'system', datetime('now'))`
+        ).run();
+      }
+    }
+
+    // Add theory_marks & practical_marks columns to marks_entries (used strictly for Preboard I & II)
+    const markCols = db.prepare('PRAGMA table_info(marks_entries)').all() as Array<{ name: string }>;
+    if (!markCols.some((c) => c.name === 'theory_marks')) {
+      db.exec('ALTER TABLE marks_entries ADD COLUMN theory_marks REAL DEFAULT NULL;');
+    }
+    if (!markCols.some((c) => c.name === 'practical_marks')) {
+      db.exec('ALTER TABLE marks_entries ADD COLUMN practical_marks REAL DEFAULT NULL;');
+    }
+
+    // v3 migration: UT-I (20) & Half Yearly (80) for ALL classes; Preboard I & II (80 Theory + 20 Practical = 100) for Class 10 & 12 only
+    const migratedV3Row = db
+      .prepare("SELECT setting_value_json FROM app_settings WHERE setting_key = 'board_exams_migrated_v3'")
+      .get() as { setting_value_json?: string } | undefined;
+
+    if (!migratedV3Row) {
+      const sessions = db.prepare('SELECT id, name FROM academic_sessions').all() as Array<{ id: number; name: string }>;
+      if (sessions.length > 0) {
+        for (const sess of sessions) {
+          // Restore UT-I to ALL classes & ensure UT-II/Annual are NON_BOARD
+          db.prepare("UPDATE exam_types SET applicable_classes = 'ALL', sort_order = 1 WHERE session_id = ? AND UPPER(code) = 'UT1'").run(sess.id);
+          db.prepare("UPDATE exam_types SET applicable_classes = 'ALL', sort_order = 2 WHERE session_id = ? AND UPPER(code) = 'HY'").run(sess.id);
+          db.prepare("UPDATE exam_types SET applicable_classes = 'NON_BOARD', sort_order = 3 WHERE session_id = ? AND UPPER(code) = 'UT2'").run(sess.id);
+          db.prepare("UPDATE exam_types SET applicable_classes = 'NON_BOARD', sort_order = 4 WHERE session_id = ? AND UPPER(code) IN ('ANN', 'ANNUAL')").run(sess.id);
+          db.prepare("UPDATE exam_types SET applicable_classes = 'BOARD_10_12', sort_order = 5 WHERE session_id = ? AND UPPER(code) IN ('PB1', 'PREBOARD1')").run(sess.id);
+          db.prepare("UPDATE exam_types SET applicable_classes = 'BOARD_10_12', sort_order = 6 WHERE session_id = ? AND UPPER(code) IN ('PB2', 'PREBOARD2')").run(sess.id);
+
+          // Remove separate PRAC exam added in v2 if unused, else deactivate it so no marks are lost
+          const pracRows = db
+            .prepare("SELECT id FROM exam_types WHERE session_id = ? AND UPPER(code) IN ('PRAC', 'PRACTICAL')")
+            .all(sess.id) as Array<{ id: number }>;
+          for (const pr of pracRows) {
+            const mCnt = db.prepare('SELECT COUNT(*) AS c FROM marks_entries WHERE exam_id = ?').get(pr.id) as { c: number };
+            if (mCnt.c === 0) {
+              db.prepare('DELETE FROM exam_subject_config WHERE exam_id = ?').run(pr.id);
+              db.prepare('DELETE FROM exam_types WHERE id = ?').run(pr.id);
+            } else {
+              db.prepare('UPDATE exam_types SET is_active = 0 WHERE id = ?').run(pr.id);
+            }
+          }
+        }
+        db.prepare(
+          `INSERT OR REPLACE INTO app_settings (setting_key, setting_value_json, updated_by, updated_at)
+           VALUES ('board_exams_migrated_v3', '{"done":true}', 'system', datetime('now'))`
+        ).run();
+      }
+    }
+  } catch (err) {
+    console.warn('[Schema] Board exams migration warning:', err);
   }
 
   const ctx = { db, paths };

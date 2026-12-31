@@ -1,7 +1,21 @@
 import React, { useEffect, useState } from 'react';
-import { Cloud, Lock, ShieldCheck, UserCheck, Users } from 'lucide-react';
+import { Cloud, Lock, RefreshCw, ShieldCheck, UserCheck, Users } from 'lucide-react';
 import { AuthUser } from '../../shared/types/erp';
-import { AuthStatus, claimInitialAdmin, loginUser } from '../services/apiClient';
+import {
+  AuthStatus,
+  claimInitialAdmin,
+  erpRpc,
+  isElectronRuntime,
+  loginUser,
+  loginWithGoogle,
+  logoutUser,
+} from '../services/apiClient';
+import {
+  formatCloudError,
+  resolveActiveGoogleSchoolId,
+  signInCloudWithGoogle,
+  syncLatestCloudDataAfterGoogleLogin,
+} from '../services/firebaseClient';
 import { SchoolCrest } from './SchoolCrest';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 import principalAvatar from '../assets/images/principal_avatar_1798351863695.jpg';
@@ -10,8 +24,11 @@ interface LoginScreenProps {
   status: AuthStatus;
   initialNotice?: string;
   initialPortal?: 'principal' | 'staff';
-  onAuthenticated: (user: AuthUser) => void;
-  onOpenCloudViewer?: () => void;
+  onAuthenticated: (
+    user: AuthUser,
+    meta?: { schoolId?: string; shouldPushLocal?: boolean }
+  ) => void;
+  onOpenCloudViewer?: (schoolId?: string) => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -33,6 +50,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState(initialNotice || '');
   const [submitting, setSubmitting] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [syncProgress, setSyncProgress] = useState('');
 
   useEffect(() => {
     if (isClaimMode) {
@@ -46,8 +65,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const handlePortalSwitch = (nextPortal: 'principal' | 'staff') => {
     if (isClaimMode && nextPortal === 'principal' && !hasPrincipal) {
-      setError('Pehle Admin (Super Admin) account setup karein — uske baad Admin Principal ka role create karega.');
-      return;
+      // Allow switching to Principal Login tab when user intends to sign in with Google
+      // (Username/passcode still requires Admin setup first, which we note inside the card)
     }
     setPortal(nextPortal);
     setError('');
@@ -63,6 +82,55 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   };
 
   const isAdminClaimSubmit = isClaimMode && portal === 'staff';
+
+  const handleGoogleSignIn = async () => {
+    setError('');
+    setSyncProgress('Opening Google Sign-In...');
+    setGoogleBusy(true);
+    try {
+      const firebaseUser = await signInCloudWithGoogle();
+      setSyncProgress('Checking authorized school role...');
+      const resolved = await resolveActiveGoogleSchoolId(firebaseUser);
+
+      if (portal === 'staff' && resolved.role === 'Principal') {
+        throw new Error(
+          'Yeh Google account Principal role ke liye authorized hai. Kripya "Principal Login" tab par jakar Sign in with Google karein.'
+        );
+      }
+
+      setSyncProgress('Verifying secure ERP session...');
+      const idToken = await firebaseUser.getIdToken();
+      const res = await loginWithGoogle(idToken, resolved.schoolId, portal);
+
+      if (res.user.role === 'Admin') {
+        const syncRes = await syncLatestCloudDataAfterGoogleLogin(res.schoolId, (msg) =>
+          setSyncProgress(msg)
+        );
+        onAuthenticated(res.user, {
+          schoolId: res.schoolId,
+          shouldPushLocal: syncRes.shouldPushLocal,
+        });
+      } else {
+        // Principal login: if Web DB is empty after container reset, open Live Principal Cloud View immediately
+        if (!isElectronRuntime() && onOpenCloudViewer) {
+          const state = await erpRpc<{ studentCount: number; marksCount: number; feeTxCount: number }>(
+            'cloud:getSyncState'
+          ).catch(() => ({ studentCount: 0, marksCount: 0, feeTxCount: 0 }));
+          if (state.studentCount === 0 && state.marksCount === 0 && state.feeTxCount === 0) {
+            await logoutUser().catch(() => {});
+            onOpenCloudViewer(res.schoolId);
+            return;
+          }
+        }
+        onAuthenticated(res.user, { schoolId: res.schoolId });
+      }
+    } catch (err: any) {
+      setError(formatCloudError(err));
+    } finally {
+      setSyncProgress('');
+      setGoogleBusy(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -200,6 +268,62 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </div>
           )}
 
+          {syncProgress && (
+            <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-blue-50 border border-blue-200 text-xs font-medium text-blue-800 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span>{syncProgress}</span>
+            </div>
+          )}
+
+          {/* Persistent Google Account Sign-In (Works on both Web & EXE, auto-syncs last saved data) */}
+          <div className="mb-4 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+            <button
+              type="button"
+              disabled={googleBusy || submitting}
+              onClick={handleGoogleSignIn}
+              className="w-full py-2.5 px-4 bg-white hover:bg-slate-100 border border-slate-300 text-[#0B1F3A] font-bold text-sm rounded-lg transition-colors flex items-center justify-center gap-2.5 shadow-2xs disabled:opacity-50"
+            >
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                />
+              </svg>
+              <span>
+                {googleBusy
+                  ? 'Signing in & Syncing...'
+                  : isPrincipalPortal
+                  ? 'Principal Sign in with Google'
+                  : 'Admin Sign in with Google'}
+              </span>
+            </button>
+            <p className="text-[11px] text-slate-600 text-center leading-snug">
+              {isPrincipalPortal
+                ? 'Always saved login · Authorized Gmail se Web aur EXE dono par last saved data dikhega.'
+                : 'Always saved login · Web aur EXE dono par same Gmail se login karein aur last saved data auto-restore payein.'}
+            </p>
+          </div>
+
+          <div className="relative flex items-center justify-center mb-4">
+            <div className="border-t border-slate-200 w-full" />
+            <span className="bg-white px-2.5 text-[11px] font-semibold text-slate-400 uppercase tracking-wider shrink-0">
+              or offline passcode
+            </span>
+            <div className="border-t border-slate-200 w-full" />
+          </div>
+
           <form onSubmit={handleSubmit} className="space-y-4">
             {isAdminClaimSubmit && (
               <div>
@@ -304,11 +428,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <div className="mt-5 pt-4 border-t border-slate-200 space-y-2 text-center">
               <button
                 type="button"
-                onClick={onOpenCloudViewer}
+                onClick={() => onOpenCloudViewer()}
                 className="w-full py-2.5 px-4 border border-[#C89B3C] bg-[#FBF4E2] hover:bg-[#F5E7C1] text-[#0B1F3A] font-bold text-xs rounded-lg transition-colors flex items-center justify-center gap-2"
               >
                 <Cloud className="w-4 h-4 text-[#A67C24]" />
-                <span>Principal Cloud View (Free — Google Sign-In)</span>
+                <span>Principal Live Cloud Dashboard (Read-Only)</span>
               </button>
               <PWAInstallButton />
               <p className="text-[11px] text-slate-500">

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { filterExamsForClass, isExamApplicableToClass, resolveExamApplicableScope } from '../config/exams.ts';
 import { type AppModuleConfig, createDefaultModuleConfig, normalizeModuleConfig } from '../config/modules.ts';
 import type { SchoolProfile, Student } from '../types/erp.ts';
 import { ExamSchemeLookup, syncAllSessionsMarksMaxMarksForSubject, syncMarksEntriesMaxMarks } from './examBounds.ts';
@@ -167,14 +168,20 @@ export class CoreService {
       )
       .all(activeSessionId);
 
-    const exams = this.db
-      .prepare(
-        `SELECT id, session_id AS sessionId, name, code, exam_date AS examDate, max_marks AS maxMarks,
-                passing_marks AS passingMarks, weightage, sort_order AS sortOrder,
-                is_locked AS isLocked, is_approved AS isApproved, approved_by AS approvedBy, is_active AS isActive
-         FROM exam_types WHERE session_id = ? ORDER BY sort_order`
-      )
-      .all(activeSessionId);
+    const exams = (
+      this.db
+        .prepare(
+          `SELECT id, session_id AS sessionId, name, code, exam_date AS examDate, max_marks AS maxMarks,
+                  passing_marks AS passingMarks, weightage, sort_order AS sortOrder,
+                  COALESCE(applicable_classes, 'ALL') AS applicableClasses,
+                  is_locked AS isLocked, is_approved AS isApproved, approved_by AS approvedBy, is_active AS isActive
+           FROM exam_types WHERE session_id = ? ORDER BY sort_order`
+        )
+        .all(activeSessionId) as Array<Record<string, any>>
+    ).map((ex) => ({
+      ...ex,
+      applicableClasses: resolveExamApplicableScope(ex),
+    }));
 
     const gradingRules = this.db
       .prepare(
@@ -204,6 +211,7 @@ export class CoreService {
       .prepare(
         `SELECT id, session_id AS sessionId, exam_id AS examId, class_id AS classId,
                 subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks,
+                theory_max_marks AS theoryMaxMarks, practical_max_marks AS practicalMaxMarks,
                 is_applicable AS isApplicable
          FROM exam_subject_config WHERE session_id = ?`
       )
@@ -424,12 +432,14 @@ export class CoreService {
       const cnt = this.db.prepare('SELECT COUNT(*) AS c FROM exam_types WHERE session_id = ?').get(newSessId) as { c: number };
       if (cnt.c === 0) {
         this.db.prepare(`
-          INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order) VALUES
-          (?, 'UT-I', 'UT1', '', 20, 7, 10, 1),
-          (?, 'Half Yearly', 'HY', '', 80, 27, 40, 2),
-          (?, 'UT-II', 'UT2', '', 20, 7, 10, 3),
-          (?, 'Annual', 'ANN', '', 80, 27, 40, 4)
-        `).run(newSessId, newSessId, newSessId, newSessId);
+          INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, applicable_classes) VALUES
+          (?, 'UT-I', 'UT1', '', 20, 7, 10, 1, 'ALL'),
+          (?, 'Half Yearly', 'HY', '', 80, 27, 40, 2, 'ALL'),
+          (?, 'UT-II', 'UT2', '', 20, 7, 10, 3, 'NON_BOARD'),
+          (?, 'Annual', 'ANN', '', 80, 27, 40, 4, 'NON_BOARD'),
+          (?, 'Preboard I', 'PB1', '', 100, 33, 10, 5, 'BOARD_10_12'),
+          (?, 'Preboard II', 'PB2', '', 100, 33, 40, 6, 'BOARD_10_12')
+        `).run(newSessId, newSessId, newSessId, newSessId, newSessId, newSessId);
       }
     }
     this.logAudit('Masters', 'SAVE_SESSION', payload.name, 'Saved academic session', user);
@@ -1811,10 +1821,22 @@ export class CoreService {
         0);
 
     const liveScheme = new ExamSchemeLookup(this.db, sid, filters.classId || undefined);
-    const examListDash = this.db
-      .prepare('SELECT id, name, code, sort_order AS sortOrder FROM exam_types WHERE session_id = ? AND is_active = 1 ORDER BY sort_order')
-      .all(sid) as Array<{ id: number; name: string; code: string; sortOrder: number }>;
+    const examListDash = (
+      this.db
+        .prepare(
+          `SELECT id, name, code, sort_order AS sortOrder, COALESCE(applicable_classes, 'ALL') AS applicableClasses
+           FROM exam_types WHERE session_id = ? AND is_active = 1 ORDER BY sort_order`
+        )
+        .all(sid) as Array<{ id: number; name: string; code: string; sortOrder: number; applicableClasses: string }>
+    ).map((e) => ({ ...e, applicableClasses: resolveExamApplicableScope(e) }));
     const activeExamIdSet = new Set(examListDash.map((e) => e.id));
+    const examObjMap = new Map(examListDash.map((e) => [e.id, e]));
+
+    const allActiveClassesDash = this.db
+      .prepare('SELECT id, name, code FROM classes WHERE is_active = 1')
+      .all() as Array<{ id: number; name: string; code: string }>;
+    const classObjMap = new Map(allActiveClassesDash.map((c) => [c.id, c]));
+    const selectedClassDash = filters.classId ? classObjMap.get(filters.classId) : undefined;
 
     const allDashMarks = this.db
       .prepare(
@@ -1857,9 +1879,11 @@ export class CoreService {
     const subFailMap = new Map<number, { subjectId: number; subjectName: string; appeared: number; failedCount: number; pctSum: number; pctCount: number }>();
     const classPerfMap = new Map<number, { className: string; classSort: number; pctSum: number; pctCount: number; studentIds: Set<number> }>();
     const examAvgDashMap = new Map<number, { pctSum: number; pctCount: number; studentIds: Set<number> }>();
+    const examStudentPassMap = new Map<number, Map<number, { obtained: number; max: number; passMarks: number; failedSubs: number }>>();
 
     for (const m of allDashMarks) {
       if (!activeExamIdSet.has(m.examId)) continue;
+      if (!isExamApplicableToClass(examObjMap.get(m.examId), classObjMap.get(m.classId))) continue;
       if (!liveScheme.isOpted(m.studentId, m.subjectId)) continue;
       const bound = liveScheme.resolve(m.examId, m.classId, m.subjectId);
       if (!bound.isApplicable || bound.maxMarks <= 0) continue;
@@ -1875,6 +1899,19 @@ export class CoreService {
       if (pct !== null) {
         ea.pctSum += pct;
         ea.pctCount += 1;
+      }
+
+      if (m.resultCode === 'NUMERIC' || m.resultCode === 'AB') {
+        if (!examStudentPassMap.has(m.examId)) examStudentPassMap.set(m.examId, new Map());
+        const stMap = examStudentPassMap.get(m.examId)!;
+        if (!stMap.has(m.studentId)) {
+          stMap.set(m.studentId, { obtained: 0, max: 0, passMarks: 0, failedSubs: 0 });
+        }
+        const spEx = stMap.get(m.studentId)!;
+        if (isNumeric) spEx.obtained += Number(m.marksObtained);
+        spEx.max += bound.maxMarks;
+        spEx.passMarks += bound.passingMarks;
+        if (isFail) spEx.failedSubs += 1;
       }
 
       if (m.examId !== activeExamId) continue;
@@ -2028,22 +2065,218 @@ export class CoreService {
       })
       .sort((a, b) => (classSortMap.get(a.className) ?? 999) - (classSortMap.get(b.className) ?? 999));
 
-    // Examwise Average % & Delta Difference
-    let prevDashAvg: number | null = null;
-    const examAverageTrend = examListDash.map((ex) => {
+    // Examwise Average %, Pass %, & Delta Difference
+    const computePassPctForExams = (examIds: number[]): { passPct: number | null; assessedStudents: number } => {
+      let assessed = 0;
+      let passed = 0;
+      const seenStu = new Set<string>();
+      for (const eid of examIds) {
+        const stMap = examStudentPassMap.get(eid);
+        if (!stMap) continue;
+        for (const [stuId, st] of stMap.entries()) {
+          if (st.max <= 0) continue;
+          const uniq = `${eid}:${stuId}`;
+          if (seenStu.has(uniq)) continue;
+          seenStu.add(uniq);
+          assessed++;
+          const stPct = (st.obtained / st.max) * 100;
+          const passThresh = (st.passMarks / st.max) * 100;
+          if (st.failedSubs === 0 && stPct + 0.0001 >= passThresh) passed++;
+        }
+      }
+      return {
+        passPct: assessed > 0 ? Number(((passed / assessed) * 100).toFixed(1)) : null,
+        assessedStudents: assessed,
+      };
+    };
+
+    const filteredExamListDash = selectedClassDash
+      ? filterExamsForClass(examListDash, selectedClassDash)
+      : examListDash;
+
+    let prevAllAvg: number | null = null;
+    let prevNonBoardAvg: number | null = null;
+    let prevBoardAvg: number | null = null;
+
+    const examAverageTrend = filteredExamListDash.map((ex) => {
       const rec = examAvgDashMap.get(ex.id);
       const avg = rec && rec.pctCount > 0 ? Number((rec.pctSum / rec.pctCount).toFixed(1)) : null;
-      const diffFromPrev = avg !== null && prevDashAvg !== null ? Number((avg - prevDashAvg).toFixed(1)) : null;
-      if (avg !== null) prevDashAvg = avg;
+      const { passPct } = computePassPctForExams([ex.id]);
+
+      let comparePrev: number | null = prevAllAvg;
+      if (!selectedClassDash) {
+        if (ex.applicableClasses === 'NON_BOARD') comparePrev = prevNonBoardAvg ?? prevAllAvg;
+        else if (ex.applicableClasses === 'BOARD_10_12') comparePrev = prevBoardAvg ?? prevAllAvg;
+      }
+
+      const diffFromPrev = avg !== null && comparePrev !== null ? Number((avg - comparePrev).toFixed(1)) : null;
+      if (avg !== null) {
+        if (ex.applicableClasses === 'ALL') {
+          prevAllAvg = avg;
+          prevNonBoardAvg = avg;
+          prevBoardAvg = avg;
+        } else if (ex.applicableClasses === 'NON_BOARD') {
+          prevNonBoardAvg = avg;
+        } else if (ex.applicableClasses === 'BOARD_10_12') {
+          prevBoardAvg = avg;
+        }
+      }
       return {
         examId: ex.id,
         examName: ex.name,
         examCode: ex.code,
+        applicableClasses: ex.applicableClasses,
         averagePct: avg,
+        passPct,
         studentsCount: Number(rec?.studentIds.size || 0),
         diffFromPrev,
       };
     });
+
+    // Whole-School Chronological Performance Trend (combines Term-3 UT2+PB1 & Final ANN+PB2 when All Classes selected)
+    let rawStageTrend: Array<{
+      stageKey: string;
+      examName: string;
+      examCode: string;
+      averagePct: number | null;
+      passPct: number | null;
+      studentsCount: number;
+    }> = [];
+
+    if (selectedClassDash) {
+      rawStageTrend = examAverageTrend.map((e) => ({
+        stageKey: `EXAM_${e.examId}`,
+        examName: e.examName,
+        examCode: e.examCode,
+        averagePct: e.averagePct,
+        passPct: e.passPct,
+        studentsCount: e.studentsCount,
+      }));
+    } else {
+      const buildStage = (stageKey: string, codes: string[], fallbackLabel: string, fallbackCode: string) => {
+        const matchedExams = examListDash.filter((e) => codes.includes(String(e.code || '').toUpperCase()));
+        if (matchedExams.length === 0) return null;
+        let pctSum = 0;
+        let pctCount = 0;
+        const studentIds = new Set<number>();
+        const activeNamesWithData: string[] = [];
+        for (const ex of matchedExams) {
+          const rec = examAvgDashMap.get(ex.id);
+          if (rec && rec.pctCount > 0) {
+            pctSum += rec.pctSum;
+            pctCount += rec.pctCount;
+            rec.studentIds.forEach((id) => studentIds.add(id));
+            activeNamesWithData.push(ex.name);
+          }
+        }
+        const { passPct } = computePassPctForExams(matchedExams.map((e) => e.id));
+        const examName =
+          activeNamesWithData.length === 1
+            ? activeNamesWithData[0]
+            : activeNamesWithData.length > 1
+            ? activeNamesWithData.join(' / ')
+            : matchedExams.length === 1
+            ? matchedExams[0].name
+            : fallbackLabel;
+        return {
+          stageKey,
+          examName,
+          examCode: matchedExams.length === 1 ? matchedExams[0].code : fallbackCode,
+          averagePct: pctCount > 0 ? Number((pctSum / pctCount).toFixed(1)) : null,
+          passPct,
+          studentsCount: studentIds.size,
+        };
+      };
+
+      const stage1 = buildStage('STAGE_1', ['UT1'], 'UT-I', 'UT-I');
+      const stage2 = buildStage('STAGE_2', ['HY'], 'Half Yearly', 'HY');
+      const stage3 = buildStage('STAGE_3', ['UT2', 'PB1', 'PREBOARD1'], 'UT-II / Preboard I', 'Term 3');
+      const stage4 = buildStage('STAGE_4', ['ANN', 'ANNUAL', 'PB2', 'PREBOARD2'], 'Annual / Preboard II', 'Final');
+      for (const st of [stage1, stage2, stage3, stage4]) {
+        if (st) rawStageTrend.push(st);
+      }
+
+      const knownCodes = new Set(['UT1', 'HY', 'UT2', 'ANN', 'ANNUAL', 'PB1', 'PB2', 'PREBOARD1', 'PREBOARD2']);
+      for (const ex of examListDash) {
+        if (knownCodes.has(String(ex.code || '').toUpperCase())) continue;
+        const rec = examAvgDashMap.get(ex.id);
+        if (!rec || rec.pctCount === 0) continue;
+        const { passPct } = computePassPctForExams([ex.id]);
+        rawStageTrend.push({
+          stageKey: `EXAM_${ex.id}`,
+          examName: ex.name,
+          examCode: ex.code,
+          averagePct: Number((rec.pctSum / rec.pctCount).toFixed(1)),
+          passPct,
+          studentsCount: rec.studentIds.size,
+        });
+      }
+    }
+
+    let prevStageAvg: number | null = null;
+    let prevStagePass: number | null = null;
+    const schoolPerformanceTrend = rawStageTrend.map((st) => {
+      const diffFromPrev =
+        st.averagePct !== null && prevStageAvg !== null
+          ? Number((st.averagePct - prevStageAvg).toFixed(1))
+          : null;
+      const passDiffFromPrev =
+        st.passPct !== null && prevStagePass !== null
+          ? Number((st.passPct - prevStagePass).toFixed(1))
+          : null;
+      if (st.averagePct !== null) prevStageAvg = st.averagePct;
+      if (st.passPct !== null) prevStagePass = st.passPct;
+      return {
+        ...st,
+        diffFromPrev,
+        passDiffFromPrev,
+      };
+    });
+
+    const conductedStages = schoolPerformanceTrend.filter((s) => s.averagePct !== null);
+    const latestStage = conductedStages.length >= 1 ? conductedStages[conductedStages.length - 1] : null;
+    const prevStage = conductedStages.length >= 2 ? conductedStages[conductedStages.length - 2] : null;
+    const firstStage = conductedStages.length >= 1 ? conductedStages[0] : null;
+
+    const deltaAvgPct =
+      latestStage && prevStage && latestStage.averagePct !== null && prevStage.averagePct !== null
+        ? Number((latestStage.averagePct - prevStage.averagePct).toFixed(1))
+        : null;
+    const deltaPassPct =
+      latestStage && prevStage && latestStage.passPct !== null && prevStage.passPct !== null
+        ? Number((latestStage.passPct - prevStage.passPct).toFixed(1))
+        : null;
+    const overallDeltaFromFirst =
+      latestStage && firstStage && conductedStages.length >= 2 && latestStage.averagePct !== null && firstStage.averagePct !== null
+        ? Number((latestStage.averagePct - firstStage.averagePct).toFixed(1))
+        : null;
+
+    const trendStatus: 'increased' | 'decreased' | 'unchanged' | 'insufficient' =
+      deltaAvgPct === null
+        ? 'insufficient'
+        : deltaAvgPct > 0.05
+        ? 'increased'
+        : deltaAvgPct < -0.05
+        ? 'decreased'
+        : 'unchanged';
+
+    const schoolPerformanceSummary = {
+      conductedExamsCount: conductedStages.length,
+      latestExamName: latestStage?.examName ?? null,
+      latestExamCode: latestStage?.examCode ?? null,
+      latestAvgPct: latestStage?.averagePct ?? null,
+      latestPassPct: latestStage?.passPct ?? null,
+      latestStudentsCount: latestStage?.studentsCount ?? 0,
+      previousExamName: prevStage?.examName ?? null,
+      previousExamCode: prevStage?.examCode ?? null,
+      previousAvgPct: prevStage?.averagePct ?? null,
+      previousPassPct: prevStage?.passPct ?? null,
+      deltaAvgPct,
+      deltaPassPct,
+      overallDeltaFromFirst,
+      firstExamName: firstStage?.examName ?? null,
+      trendStatus,
+    };
 
     const recentTransactions = this.db
       .prepare(
@@ -2057,12 +2290,22 @@ export class CoreService {
       )
       .all(sid);
 
-    const upcomingExams = this.db
-      .prepare(
-        `SELECT id, name, code, exam_date AS examDate, max_marks AS maxMarks, weightage, is_locked AS isLocked, is_approved AS isApproved
-         FROM exam_types WHERE session_id = ? AND is_active = 1 ORDER BY sort_order`
-      )
-      .all(sid);
+    const upcomingExamsRaw = (
+      this.db
+        .prepare(
+          `SELECT id, name, code, exam_date AS examDate, max_marks AS maxMarks, weightage,
+                  COALESCE(applicable_classes, 'ALL') AS applicableClasses,
+                  is_locked AS isLocked, is_approved AS isApproved
+           FROM exam_types WHERE session_id = ? AND is_active = 1 ORDER BY sort_order`
+        )
+        .all(sid) as Array<Record<string, any>>
+    ).map((ex) => ({
+      ...ex,
+      applicableClasses: resolveExamApplicableScope(ex),
+    }));
+    const upcomingExams = selectedClassDash
+      ? filterExamsForClass(upcomingExamsRaw, selectedClassDash)
+      : upcomingExamsRaw;
 
     const notifications = this.db
       .prepare(
@@ -2098,6 +2341,8 @@ export class CoreService {
       resultCategories,
       resultCategoriesByClass,
       examAverageTrend,
+      schoolPerformanceTrend,
+      schoolPerformanceSummary,
       top10Students,
       weakStudents,
       subjectFailureAnalysis,

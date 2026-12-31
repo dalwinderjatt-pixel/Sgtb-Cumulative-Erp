@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
   Award,
   BarChart3,
   Bell,
@@ -15,6 +17,7 @@ import {
   Grid,
   IndianRupee,
   Layers,
+  Minus,
   Printer,
   RefreshCw,
   TrendingUp,
@@ -22,10 +25,18 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
+import { filterExamsForClass, getExamScopeLabel, pickEquivalentExamId, shortExamCodeLabel } from '../../shared/config/exams';
 import { isModuleAllowedForUser } from '../../shared/config/modules';
 import { AuthUser } from '../../shared/types/erp';
 import { erpRpc, onDataChanged } from '../services/apiClient';
-import { AreaLineChart, DonutChart, HorizontalBarList, StackedCategoryBarChart, VerticalBarChart } from './Charts';
+import {
+  AreaLineChart,
+  DonutChart,
+  HorizontalBarList,
+  PerformanceTrendChart,
+  StackedCategoryBarChart,
+  VerticalBarChart,
+} from './Charts';
 
 interface DashboardViewProps {
   masters: any;
@@ -93,6 +104,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ masters, sessionId
     (s: any) => !classId || s.classId === Number(classId)
   );
 
+  const selectedClassObj = (masters?.classes || []).find((c: any) => String(c.id) === classId) || null;
+  const activeExams = (masters?.exams || []).filter((ex: any) => ex.isActive !== 0);
+  const availableExams = selectedClassObj ? filterExamsForClass(activeExams, selectedClassObj) : activeExams;
+
   useEffect(() => {
     const activeCls = masters?.classes || [];
     if (classId && activeCls.length > 0 && !activeCls.some((c: any) => String(c.id) === classId)) {
@@ -102,6 +117,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ masters, sessionId
     }
     if (sectionId && !filteredSections.some((s: any) => String(s.id) === sectionId)) {
       setSectionId('');
+    }
+    if (examId && selectedClassObj && !availableExams.some((ex: any) => String(ex.id) === examId)) {
+      const eq = pickEquivalentExamId(Number(examId), activeExams, selectedClassObj);
+      setExamId(eq ? String(eq) : '');
     }
   }, [masters, classId]);
 
@@ -350,9 +369,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ masters, sessionId
               className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
             >
               <option value="">Default (Half Yearly)</option>
-              {(masters?.exams || []).map((ex: any) => (
+              {availableExams.map((ex: any) => (
                 <option key={ex.id} value={ex.id}>
-                  {ex.name} ({ex.weightage}%)
+                  {ex.name}
+                  {!selectedClassObj && ex.applicableClasses && ex.applicableClasses !== 'ALL'
+                    ? ` · ${getExamScopeLabel(ex.applicableClasses)}`
+                    : ''}{' '}
+                  ({ex.weightage}%)
                 </option>
               ))}
             </select>
@@ -528,6 +551,200 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ masters, sessionId
       </div>
       )}
 
+      {/* Whole-School Performance Trend Graph (Increase / Decrease vs Previous Exam) */}
+      {showExams && (() => {
+        const trendSeries: any[] = data?.schoolPerformanceTrend || [];
+        const summary = data?.schoolPerformanceSummary || null;
+        const status: string = summary?.trendStatus || 'insufficient';
+        const delta = summary?.deltaAvgPct;
+        const passDelta = summary?.deltaPassPct;
+        const overallDelta = summary?.overallDeltaFromFirst;
+
+        const scopeTitle = selectedClassObj
+          ? `${selectedClassObj.name} — Performance Trend`
+          : 'Whole-School Performance Trend';
+
+        const verdictConfig =
+          status === 'increased'
+            ? {
+                wrap: 'bg-emerald-50 border-emerald-200 text-emerald-900',
+                iconWrap: 'bg-emerald-600 text-white',
+                Icon: ArrowUpRight,
+                headline: `Performance Increased (+${Number(delta || 0).toFixed(1)}%)`,
+                detail: `${summary.previousExamName} (${Number(summary.previousAvgPct || 0).toFixed(1)}%) → ${summary.latestExamName} (${Number(summary.latestAvgPct || 0).toFixed(1)}%)`,
+              }
+            : status === 'decreased'
+              ? {
+                  wrap: 'bg-red-50 border-red-200 text-red-900',
+                  iconWrap: 'bg-red-600 text-white',
+                  Icon: ArrowDownRight,
+                  headline: `Performance Decreased (${Number(delta || 0).toFixed(1)}%)`,
+                  detail: `${summary.previousExamName} (${Number(summary.previousAvgPct || 0).toFixed(1)}%) → ${summary.latestExamName} (${Number(summary.latestAvgPct || 0).toFixed(1)}%)`,
+                }
+              : status === 'unchanged'
+                ? {
+                    wrap: 'bg-slate-50 border-slate-200 text-slate-900',
+                    iconWrap: 'bg-slate-600 text-white',
+                    Icon: Minus,
+                    headline: 'Performance Unchanged (0.0%)',
+                    detail: `${summary.previousExamName} (${Number(summary.previousAvgPct || 0).toFixed(1)}%) → ${summary.latestExamName} (${Number(summary.latestAvgPct || 0).toFixed(1)}%)`,
+                  }
+                : {
+                    wrap: 'bg-amber-50/70 border-amber-200 text-amber-950',
+                    iconWrap: 'bg-amber-600 text-white',
+                    Icon: TrendingUp,
+                    headline:
+                      summary?.conductedExamsCount === 1
+                        ? `Baseline Recorded (${Number(summary.latestAvgPct || 0).toFixed(1)}%)`
+                        : 'Waiting for Exam Comparison Data',
+                    detail:
+                      summary?.conductedExamsCount === 1
+                        ? `Marks entered for ${summary.latestExamName}. Enter marks for the next exam to see increase or decrease.`
+                        : 'Enter marks for at least two examinations to track whole-school improvement or decline.',
+                  };
+
+        const VerdictIcon = verdictConfig.Icon;
+
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-[#0B1F3A] flex items-center gap-1.5">
+                  <TrendingUp className="w-4 h-4 text-[#1D74E4]" />
+                  <span>{scopeTitle} (Exam-by-Exam Graph)</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Nur–IX &amp; XI: UT-I, Half Yearly, UT-II, Annual · Class 10 &amp; 12: UT-I, Half Yearly, Preboard I (80 Th + 20 Pr), Preboard II (80 Th + 20 Pr)
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('exams')}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-[#0B1F3A] hover:bg-slate-50"
+                >
+                  Enter Marks
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('merit')}
+                  className="px-3 py-1.5 rounded-lg bg-[#0B1F3A] text-white text-[11px] font-semibold hover:bg-[#132D52]"
+                >
+                  Compare Exams →
+                </button>
+              </div>
+            </div>
+
+            <div className="p-4 space-y-4">
+              {/* Explicit Increase / Decrease Verdict Bar */}
+              <div className={`rounded-xl border px-3.5 py-3 flex flex-wrap items-center justify-between gap-3 ${verdictConfig.wrap}`}>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${verdictConfig.iconWrap}`}>
+                    <VerdictIcon className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-extrabold leading-tight font-mono tabular-nums">
+                      {verdictConfig.headline}
+                    </p>
+                    <p className="text-[11px] opacity-85 mt-0.5 leading-snug">
+                      {verdictConfig.detail}
+                    </p>
+                  </div>
+                </div>
+
+                {summary && summary.conductedExamsCount > 0 && (
+                  <div className="flex flex-wrap items-center gap-4 text-xs shrink-0">
+                    <div>
+                      <p className="text-[10px] uppercase tracking-wide opacity-70 font-semibold">Latest Avg</p>
+                      <p className="font-bold font-mono tabular-nums text-sm">
+                        {Number(summary.latestAvgPct || 0).toFixed(1)}%
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] uppercase tracking-wide opacity-70 font-semibold">Latest Pass %</p>
+                      <p className="font-bold font-mono tabular-nums text-sm">
+                        {Number(summary.latestPassPct || 0).toFixed(1)}%
+                        {passDelta !== null && passDelta !== undefined && (
+                          <span className={`ml-1 text-[11px] ${passDelta > 0 ? 'text-emerald-700' : passDelta < 0 ? 'text-red-700' : 'text-slate-600'}`}>
+                            ({passDelta > 0 ? `+${Number(passDelta).toFixed(1)}` : Number(passDelta).toFixed(1)}%)
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                    {overallDelta !== null && overallDelta !== undefined && summary.conductedExamsCount >= 3 && (
+                      <div>
+                        <p className="text-[10px] uppercase tracking-wide opacity-70 font-semibold">
+                          vs {summary.firstExamName}
+                        </p>
+                        <p className={`font-bold font-mono tabular-nums text-sm ${overallDelta > 0 ? 'text-emerald-700' : overallDelta < 0 ? 'text-red-700' : ''}`}>
+                          {overallDelta > 0 ? `▲ +${Number(overallDelta).toFixed(1)}%` : overallDelta < 0 ? `▼ ${Number(overallDelta).toFixed(1)}%` : '0.0%'}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Trend Graph */}
+              <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/30">
+                <PerformanceTrendChart
+                  height={238}
+                  data={trendSeries.map((pt: any) => ({
+                    label: pt.examName,
+                    subLabel: shortExamCodeLabel(pt.examCode || ''),
+                    averagePct: pt.averagePct,
+                    passPct: pt.passPct,
+                    diffFromPrev: pt.diffFromPrev,
+                    studentsCount: pt.studentsCount,
+                  }))}
+                  emptyText="No examination marks recorded yet to draw the whole-school performance graph."
+                  emptyActionLabel="Enter Exam Marks"
+                  onEmptyAction={() => onNavigate('exams')}
+                />
+              </div>
+
+              {/* Compact Stage Metrics Strip */}
+              {trendSeries.length > 0 && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {trendSeries.map((pt: any) => {
+                    const hasAvg = pt.averagePct !== null && pt.averagePct !== undefined;
+                    const diff = pt.diffFromPrev;
+                    return (
+                      <div key={pt.stageKey || pt.examCode} className="rounded-lg border border-slate-200 bg-white px-3 py-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-[11px] font-bold text-[#0B1F3A] leading-tight">{pt.examName}</p>
+                          {diff !== null && diff !== undefined ? (
+                            <span
+                              className={`text-[10px] font-mono tabular-nums font-bold whitespace-nowrap ${
+                                diff > 0 ? 'text-emerald-700' : diff < 0 ? 'text-red-700' : 'text-slate-600'
+                              }`}
+                            >
+                              {diff > 0 ? `▲ +${Number(diff).toFixed(1)}%` : diff < 0 ? `▼ ${Number(diff).toFixed(1)}%` : '0.0%'}
+                            </span>
+                          ) : hasAvg ? (
+                            <span className="text-[10px] font-semibold text-slate-500">Base</span>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">Pending</span>
+                          )}
+                        </div>
+                        <p className="text-lg font-extrabold text-[#0B1F3A] font-mono tabular-nums mt-1">
+                          {hasAvg ? `${Number(pt.averagePct).toFixed(1)}%` : '—'}
+                        </p>
+                        <p className="text-[10px] text-slate-500 mt-0.5 font-mono tabular-nums">
+                          {hasAvg
+                            ? `Pass: ${pt.passPct !== null && pt.passPct !== undefined ? `${Number(pt.passPct).toFixed(1)}%` : '—'} · ${pt.studentsCount || 0} stu`
+                            : 'No marks entered'}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* School Result Analysis: Student Categories (Classwise) with Graph & Examwise Avg Difference */}
       {showExams && (() => {
         const cats = data?.resultCategories || { below33: 0, range33to60: 0, range60to75: 0, above75: 0, total: 0 };
@@ -664,7 +881,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ masters, sessionId
                             <tr key={ex.examId} className="hover:bg-slate-50">
                               <td className="py-2 px-3">
                                 <p className="font-semibold text-slate-900">{ex.examName}</p>
-                                <p className="text-[10px] text-slate-500">{ex.studentsCount} students</p>
+                                <p className="text-[10px] text-slate-500">
+                                  {ex.studentsCount} students
+                                  {ex.applicableClasses && ex.applicableClasses !== 'ALL'
+                                    ? ` · ${getExamScopeLabel(ex.applicableClasses)}`
+                                    : ''}
+                                </p>
                               </td>
                               <td className="py-2 px-2 text-right font-mono tabular-nums font-bold text-[#0B1F3A]">
                                 {ex.averagePct !== null && ex.averagePct !== undefined ? `${Number(ex.averagePct).toFixed(1)}%` : '—'}

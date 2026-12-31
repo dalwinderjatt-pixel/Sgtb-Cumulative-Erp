@@ -1,12 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { User } from 'firebase/auth';
 import {
   Award,
   Bell,
   BookOpen,
   Calendar,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardCheck,
+  Cloud,
+  CloudUpload,
   CreditCard,
   Database,
   Download,
@@ -23,6 +27,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Printer,
+  RefreshCw,
   Settings,
   ShieldCheck,
   TrendingUp,
@@ -46,8 +51,27 @@ import { BackupRestoreView, ReportsCenterView } from './components/ReportsBackup
 import { SchoolCampusVisual, SchoolCrest } from './components/SchoolCrest';
 import { StudentsView } from './components/StudentsView';
 import { TimetableSeatingView } from './components/TimetableSeatingView';
-import { AuthStatus, erpRpc, getAuthStatus, logoutUser, onDataChanged, restoreSession, setUnauthorizedHandler } from './services/apiClient';
-import { getUrlSchoolId } from './services/firebaseClient';
+import {
+  AuthStatus,
+  erpRpc,
+  getAuthStatus,
+  isElectronRuntime,
+  logoutUser,
+  onDataChanged,
+  restoreSession,
+  setUnauthorizedHandler,
+} from './services/apiClient';
+import {
+  DEFAULT_SCHOOL_ID,
+  formatCloudError,
+  getUrlSchoolId,
+  pushSnapshotForCurrentDb,
+  resolveActiveGoogleSchoolId,
+  runFullCloudSyncOnce,
+  signInCloudWithGoogle,
+  signOutCloud,
+  subscribeCloudAuth,
+} from './services/firebaseClient';
 import { exportPrintPdf, printDocument, PrintPreviewOptions, registerPrintPreviewHandler } from './utils/excel';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
@@ -94,6 +118,7 @@ const EXAM_CHILD_ITEMS: Array<{ id: string; label: string }> = [
   { id: 'cumulative', label: 'Cumulative Marksheet' },
   { id: 'merit', label: 'Merit List' },
   { id: 'result_analysis', label: 'Result Analysis' },
+  { id: 'blank_slip', label: 'Blank Marks Slip' },
   { id: 'progress', label: 'Progress Card' },
   { id: 'remedial', label: 'Remedial Tracker' },
 ];
@@ -142,7 +167,31 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [academicsSubTab, setAcademicsSubTab] = useState<string>('');
+  const [navTick, setNavTick] = useState<number>(0);
   const [cloudViewerOpen, setCloudViewerOpen] = useState<boolean>(() => Boolean(getUrlSchoolId()));
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [activeCloudSchoolId, setActiveCloudSchoolId] = useState<string>(() => getUrlSchoolId() || DEFAULT_SCHOOL_ID);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [hasPendingCloudChanges, setHasPendingCloudChanges] = useState<boolean>(false);
+  const [closeSyncPrompt, setCloseSyncPrompt] = useState<{
+    open: boolean;
+    source: 'exe' | 'apk';
+    syncing: boolean;
+    status: string;
+    error: string;
+  }>({
+    open: false,
+    source: 'exe',
+    syncing: false,
+    status: '',
+    error: '',
+  });
+  const pendingCloudChangesRef = useRef<boolean>(false);
+  const cloudSyncInFlightRef = useRef<boolean>(false);
+  const lastFullSyncAtRef = useRef<number>(0);
+  const snapshotTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fullBackupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const allowApkExitRef = useRef<boolean>(false);
   const [printPreview, setPrintPreview] = useState<{
     active: boolean;
     title: string;
@@ -265,6 +314,272 @@ export default function App() {
     });
   }, [currentUser, sessionId]);
 
+  useEffect(() => {
+    return subscribeCloudAuth((u) => {
+      setCloudUser(u);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!currentUser || !cloudUser) return;
+    let cancelled = false;
+    resolveActiveGoogleSchoolId(cloudUser)
+      .then((res) => {
+        if (!cancelled && res?.schoolId) {
+          setActiveCloudSchoolId(res.schoolId);
+        }
+      })
+      .catch(() => {
+        // Non-fatal fallback to current activeCloudSchoolId
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, cloudUser?.uid]);
+
+  const executeCloudSync = async (isAutoSync: boolean, targetSchoolId?: string) => {
+    if (cloudSyncInFlightRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const schoolIdToUse = targetSchoolId || activeCloudSchoolId || DEFAULT_SCHOOL_ID;
+    cloudSyncInFlightRef.current = true;
+    setCloudSyncStatus('syncing');
+    try {
+      await runFullCloudSyncOnce(schoolIdToUse, sessionId, masters, { isAutoSync });
+      lastFullSyncAtRef.current = Date.now();
+      pendingCloudChangesRef.current = false;
+      setHasPendingCloudChanges(false);
+      setCloudSyncStatus('synced');
+    } catch {
+      setCloudSyncStatus('error');
+    } finally {
+      cloudSyncInFlightRef.current = false;
+    }
+  };
+
+  const handleHeaderCloudSyncClick = async () => {
+    if (cloudSyncInFlightRef.current) return;
+    try {
+      let targetSchool = activeCloudSchoolId;
+      if (!cloudUser) {
+        setCloudSyncStatus('syncing');
+        const user = await signInCloudWithGoogle();
+        const resolved = await resolveActiveGoogleSchoolId(user);
+        targetSchool = resolved.schoolId;
+        setActiveCloudSchoolId(resolved.schoolId);
+      }
+      await executeCloudSync(false, targetSchool);
+    } catch {
+      setCloudSyncStatus('error');
+    }
+  };
+
+  const isStandaloneApk =
+    typeof window !== 'undefined' &&
+    !isElectronRuntime() &&
+    ((typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) ||
+      document.referrer.startsWith('android-app://'));
+
+  // Check on Admin load whether local offline edits from this/prior session still need cloud sync
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'Admin') {
+      pendingCloudChangesRef.current = false;
+      setHasPendingCloudChanges(false);
+      return;
+    }
+    let cancelled = false;
+    erpRpc<{ lastSyncedAt: number; lastLocalMutationAt: number; studentCount: number; marksCount: number; feeTxCount: number }>(
+      'cloud:getSyncState'
+    )
+      .then((st) => {
+        if (cancelled) return;
+        const hasAnyData = st.studentCount > 0 || st.marksCount > 0 || st.feeTxCount > 0 || st.lastSyncedAt > 0;
+        if (hasAnyData && st.lastLocalMutationAt > st.lastSyncedAt + 2000) {
+          pendingCloudChangesRef.current = true;
+          setHasPendingCloudChanges(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id, currentUser?.role]);
+
+  // Track ALL offline and online edits for Admin so EXE/APK close prompt knows if sync is pending
+  useEffect(() => {
+    if (!currentUser || currentUser.role !== 'Admin') return;
+
+    const scheduleFullBackup = () => {
+      if (!cloudUser) return;
+      if (fullBackupTimerRef.current) clearTimeout(fullBackupTimerRef.current);
+      const elapsed = Date.now() - lastFullSyncAtRef.current;
+      const cooldownWait = Math.max(90000, 120000 - elapsed);
+      fullBackupTimerRef.current = setTimeout(() => {
+        if (pendingCloudChangesRef.current) {
+          void executeCloudSync(true);
+        }
+      }, cooldownWait);
+    };
+
+    const unsub = onDataChanged((action) => {
+      if (action === 'backups:importFullData') return;
+      pendingCloudChangesRef.current = true;
+      setHasPendingCloudChanges(true);
+
+      if (cloudUser) {
+        if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+        snapshotTimerRef.current = setTimeout(() => {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+          void pushSnapshotForCurrentDb(activeCloudSchoolId, sessionId, masters).catch(() => {});
+        }, 8000);
+
+        scheduleFullBackup();
+      }
+    });
+
+    return () => {
+      unsub();
+      if (snapshotTimerRef.current) clearTimeout(snapshotTimerRef.current);
+      if (fullBackupTimerRef.current) clearTimeout(fullBackupTimerRef.current);
+    };
+  }, [currentUser?.id, currentUser?.role, cloudUser?.uid, activeCloudSchoolId, sessionId, masters]);
+
+  // Keep Windows EXE native close guard in sync with pending cloud changes
+  useEffect(() => {
+    const isPendingForExe = Boolean(isElectronRuntime() && currentUser?.role === 'Admin' && hasPendingCloudChanges);
+    window.erpApi?.setPendingCloudSync?.(isPendingForExe);
+  }, [currentUser?.role, hasPendingCloudChanges]);
+
+  // Listen for Windows EXE close button (X / Alt+F4) when unsynced changes exist
+  useEffect(() => {
+    if (!isElectronRuntime() || !window.erpApi?.onCloseRequested) return;
+    return window.erpApi.onCloseRequested(() => {
+      setCloseSyncPrompt({
+        open: true,
+        source: 'exe',
+        syncing: false,
+        status: '',
+        error: '',
+      });
+    });
+  }, []);
+
+  // Android APK / TWA back-button guard & background sync on app switch when unsynced changes exist
+  useEffect(() => {
+    if (!isStandaloneApk || !currentUser || currentUser.role !== 'Admin' || !hasPendingCloudChanges) {
+      return;
+    }
+
+    allowApkExitRef.current = false;
+    try {
+      if (!window.history.state?.sgtbApkExitGuard) {
+        window.history.pushState({ sgtbApkExitGuard: true }, '');
+      }
+    } catch {
+      // Ignore history restrictions
+    }
+
+    const onPopState = () => {
+      if (allowApkExitRef.current || !pendingCloudChangesRef.current) return;
+      try {
+        window.history.pushState({ sgtbApkExitGuard: true }, '');
+      } catch {
+        // Ignore
+      }
+      setCloseSyncPrompt({
+        open: true,
+        source: 'apk',
+        syncing: false,
+        status: '',
+        error: '',
+      });
+    };
+
+    const onVisibilityChange = () => {
+      if (
+        document.visibilityState === 'hidden' &&
+        cloudUser &&
+        pendingCloudChangesRef.current &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void pushSnapshotForCurrentDb(activeCloudSchoolId, sessionId, masters).catch(() => {});
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [isStandaloneApk, currentUser?.role, hasPendingCloudChanges, cloudUser?.uid, activeCloudSchoolId, sessionId]);
+
+  const handleClosePromptSyncAndExit = async () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setCloseSyncPrompt((p) => ({
+        ...p,
+        error:
+          p.source === 'exe'
+            ? 'Internet band hai! Internet ON karke "Sync Online & Close" dabayein, ya "Close Without Sync" chunein (PC par data safe hai).'
+            : 'Internet band hai! Internet ON karke "Sync Online & Exit" dabayein, ya "Exit Without Sync" chunein.',
+      }));
+      return;
+    }
+
+    setCloseSyncPrompt((p) => ({
+      ...p,
+      syncing: true,
+      error: '',
+      status: cloudUser ? 'Cloud backup sync ho raha hai...' : 'Google account connect ho raha hai...',
+    }));
+
+    try {
+      let targetSchool = activeCloudSchoolId;
+      if (!cloudUser) {
+        const user = await signInCloudWithGoogle();
+        const resolved = await resolveActiveGoogleSchoolId(user);
+        targetSchool = resolved.schoolId;
+        setActiveCloudSchoolId(resolved.schoolId);
+      }
+
+      await runFullCloudSyncOnce(targetSchool, sessionId, masters, {
+        isAutoSync: false,
+        onProgress: (msg) => setCloseSyncPrompt((p) => ({ ...p, status: msg })),
+      });
+
+      lastFullSyncAtRef.current = Date.now();
+      pendingCloudChangesRef.current = false;
+      setHasPendingCloudChanges(false);
+      setCloudSyncStatus('synced');
+      window.erpApi?.setPendingCloudSync?.(false);
+
+      if (closeSyncPrompt.source === 'exe' && window.erpApi?.confirmCloseWindow) {
+        await window.erpApi.confirmCloseWindow();
+      } else {
+        allowApkExitRef.current = true;
+        setCloseSyncPrompt((p) => ({ ...p, open: false, syncing: false, status: '' }));
+        window.history.back();
+      }
+    } catch (err: any) {
+      setCloseSyncPrompt((p) => ({
+        ...p,
+        syncing: false,
+        status: '',
+        error: formatCloudError(err),
+      }));
+    }
+  };
+
+  const handleClosePromptExitWithoutSync = async () => {
+    window.erpApi?.setPendingCloudSync?.(false);
+    if (closeSyncPrompt.source === 'exe' && window.erpApi?.confirmCloseWindow) {
+      await window.erpApi.confirmCloseWindow();
+    } else {
+      allowApkExitRef.current = true;
+      setCloseSyncPrompt((p) => ({ ...p, open: false, syncing: false, status: '', error: '' }));
+      window.history.back();
+    }
+  };
+
   const moduleConfig = masters?.moduleConfig || createDefaultModuleConfig();
 
   useEffect(() => {
@@ -276,6 +591,7 @@ export default function App() {
   }, [masters, currentUser, activeModule]);
 
   const handleNavigate = (moduleId: string, subTab?: string) => {
+    setNavTick((t) => t + 1);
     setActiveModule(moduleId);
     const resolvedSub =
       subTab !== undefined
@@ -288,6 +604,17 @@ export default function App() {
         ? 'daybook'
         : undefined;
     setSubTarget(resolvedSub);
+    const resolvedExamTab =
+      subTab === 'blank_slip' || moduleId === 'blank_slip'
+        ? 'blank_slip'
+        : EXAM_CHILD_IDS.includes(moduleId)
+        ? moduleId === 'exams'
+          ? 'marks'
+          : moduleId === 'result_analysis'
+          ? 'merit'
+          : moduleId
+        : '';
+    setAcademicsSubTab(resolvedExamTab);
     if (moduleId === 'students') setStudentMenuOpen(true);
     if (moduleId === 'fees') setFeeMenuOpen(true);
     if (EXAM_CHILD_IDS.includes(moduleId)) setExamMenuOpen(true);
@@ -299,8 +626,25 @@ export default function App() {
   const handleLogout = async (nextPortal?: 'principal' | 'staff') => {
     const fallbackPortal = nextPortal || (currentUser?.role === 'Principal' ? 'principal' : 'staff');
     try {
+      if (
+        currentUser?.role === 'Admin' &&
+        cloudUser &&
+        pendingCloudChangesRef.current &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        await Promise.race([
+          executeCloudSync(true),
+          new Promise<void>((resolve) => setTimeout(resolve, 6000)),
+        ]).catch(() => {});
+      }
       await logoutUser();
+      if (!nextPortal && cloudUser) {
+        await signOutCloud().catch(() => {});
+      }
     } finally {
+      pendingCloudChangesRef.current = false;
+      setHasPendingCloudChanges(false);
+      setCloudSyncStatus('idle');
       setPreferredLoginPortal(fallbackPortal);
       setCurrentUser(null);
       setMasters(null);
@@ -346,10 +690,27 @@ export default function App() {
         status={authStatus}
         initialNotice={sessionMessage}
         initialPortal={preferredLoginPortal}
-        onOpenCloudViewer={() => setCloudViewerOpen(true)}
-        onAuthenticated={(u) => {
+        onOpenCloudViewer={(schoolId) => {
+          if (schoolId) setActiveCloudSchoolId(schoolId);
+          setCloudViewerOpen(true);
+        }}
+        onAuthenticated={(u, meta) => {
           setSessionMessage('');
           setMastersError('');
+          if (meta?.schoolId) {
+            setActiveCloudSchoolId(meta.schoolId);
+          }
+          if (meta?.shouldPushLocal) {
+            pendingCloudChangesRef.current = true;
+            setHasPendingCloudChanges(true);
+            setTimeout(() => {
+              void executeCloudSync(true, meta.schoolId);
+            }, 1500);
+          } else {
+            pendingCloudChangesRef.current = false;
+            setHasPendingCloudChanges(false);
+            setCloudSyncStatus('synced');
+          }
           setPreferredLoginPortal(u.role === 'Principal' ? 'principal' : 'staff');
           setActiveModule(u.role === 'Principal' ? 'principal' : 'dashboard');
           setCurrentUser(u);
@@ -568,6 +929,62 @@ export default function App() {
                 </span>
               )}
             </button>
+
+            {currentUser.role === 'Admin' && (
+              <button
+                type="button"
+                onClick={handleHeaderCloudSyncClick}
+                disabled={cloudSyncStatus === 'syncing'}
+                title={
+                  cloudUser
+                    ? `Signed in as ${cloudUser.email} — Click to save latest data to Cloud`
+                    : 'Connect Google Account to auto-save across Web & EXE'
+                }
+                className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-colors whitespace-nowrap border ${
+                  !cloudUser
+                    ? 'bg-white/10 hover:bg-white/20 text-[#F4C44E] border-[#E0B145]/50'
+                    : cloudSyncStatus === 'syncing'
+                    ? 'bg-blue-500/20 text-blue-100 border-blue-300/40'
+                    : hasPendingCloudChanges
+                    ? 'bg-[#E0B145] hover:bg-[#F4C44E] text-[#0B1F3A] border-[#F4C44E]'
+                    : cloudSyncStatus === 'error'
+                    ? 'bg-red-500/25 hover:bg-red-500/35 text-red-100 border-red-300/50'
+                    : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 border-emerald-300/40'
+                }`}
+              >
+                {cloudSyncStatus === 'syncing' ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : !cloudUser ? (
+                  <Cloud className="w-3.5 h-3.5 shrink-0" />
+                ) : hasPendingCloudChanges ? (
+                  <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="hidden sm:inline">
+                  {!cloudUser
+                    ? 'Connect Google Sync'
+                    : cloudSyncStatus === 'syncing'
+                    ? 'Syncing...'
+                    : hasPendingCloudChanges
+                    ? 'Save to Cloud'
+                    : cloudSyncStatus === 'error'
+                    ? 'Retry Sync'
+                    : 'Cloud Synced'}
+                </span>
+                <span className="sm:hidden">
+                  {!cloudUser
+                    ? 'Sync'
+                    : cloudSyncStatus === 'syncing'
+                    ? '...'
+                    : hasPendingCloudChanges
+                    ? 'Save'
+                    : cloudSyncStatus === 'error'
+                    ? 'Retry'
+                    : 'Synced'}
+                </span>
+              </button>
+            )}
 
             <div className="hidden md:flex items-center gap-2 pl-2 border-l border-white/15">
               {currentUser.role !== 'Principal' && !moduleConfig.disabledModules.includes('principal') && (
@@ -799,7 +1216,7 @@ export default function App() {
           {/* Sub-Header Bar with Page Title & Date (omitted on screens that render their own dedicated top header) */}
           {!['cumulative', 'students', 'fees', 'accounting'].includes(activeModule) &&
             !(
-              ['exams', 'report_card', 'merit', 'result_analysis', 'progress', 'remedial'].includes(activeModule) &&
+              ['exams', 'report_card', 'merit', 'result_analysis', 'blank_slip', 'progress', 'remedial'].includes(activeModule) &&
               academicsSubTab === 'cumulative'
             ) && (
           <div className="no-print bg-white border-b border-slate-200 px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -953,6 +1370,8 @@ export default function App() {
                       masters={masters}
                       sessionId={sessionId}
                       currentUser={currentUser}
+                      initialTab={subTarget === 'report' ? 'report' : 'overview'}
+                      navTick={navTick}
                       onRefreshMasters={() => loadMasters(sessionId)}
                       onOpenStudentProgress={(stuId) => {
                         setSelectedProgressStudentId(stuId);
@@ -980,6 +1399,7 @@ export default function App() {
                     masters={masters}
                     sessionId={sessionId}
                     initialMode={(subTarget as any) || 'profile'}
+                    navTick={navTick}
                     onOpenReportCard={(stuId, clsId, secId) => {
                       setSelectedProgressStudentId(stuId);
                       setSelectedTargetClassId(clsId);
@@ -994,12 +1414,12 @@ export default function App() {
                   />
                 )}
                 {activeModule === 'attendance' && <AttendanceView masters={masters} sessionId={sessionId} />}
-                {['exams', 'report_card', 'cumulative', 'merit', 'result_analysis', 'progress', 'remedial'].includes(activeModule) && (
+                {['exams', 'report_card', 'cumulative', 'merit', 'result_analysis', 'blank_slip', 'progress', 'remedial'].includes(activeModule) && (
                   <AcademicsView
                     masters={masters}
                     sessionId={sessionId}
                     initialSubTab={
-                      subTarget === 'blank_slip'
+                      subTarget === 'blank_slip' || activeModule === 'blank_slip'
                         ? 'blank_slip'
                         : activeModule === 'exams'
                         ? 'marks'
@@ -1007,6 +1427,7 @@ export default function App() {
                         ? 'merit'
                         : (activeModule as 'report_card' | 'cumulative' | 'merit' | 'progress' | 'remedial')
                     }
+                    navTick={navTick}
                     initialStudentId={selectedProgressStudentId}
                     initialClassId={selectedTargetClassId}
                     initialSectionId={selectedTargetSectionId}
@@ -1033,6 +1454,7 @@ export default function App() {
                         ? 'daybook'
                         : 'collect'
                     }
+                    navTick={navTick}
                     initialStudentId={selectedFeeStudentId}
                     onSessionChange={(sid) => {
                       setSessionId(sid);
@@ -1045,6 +1467,7 @@ export default function App() {
                     masters={masters}
                     sessionId={sessionId}
                     initialSubTab={(subTarget as any) || (activeModule as any)}
+                    navTick={navTick}
                   />
                 )}
                 {activeModule === 'reports' && (
@@ -1065,6 +1488,7 @@ export default function App() {
                         ? 'users'
                         : 'profile'
                     }
+                    navTick={navTick}
                     onRefresh={() => loadMasters(sessionId)}
                   />
                 )}
@@ -1103,6 +1527,101 @@ export default function App() {
         </div>
       </div>
       <OfflineIndicator />
+
+      {/* Excel-Style Online Cloud Sync Confirmation Dialog on EXE Close / APK Back */}
+      {closeSyncPrompt.open && (
+        <div
+          className="no-print fixed inset-0 z-[100] bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="close-sync-title"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-2xl overflow-hidden">
+            <div className="bg-[#0B1F3A] text-white px-5 py-3.5 flex items-center justify-between border-b-2 border-[#E0B145]">
+              <div className="flex items-center gap-2.5">
+                <CloudUpload className="w-5 h-5 text-[#F4C44E]" />
+                <h3 id="close-sync-title" className="text-sm font-bold">
+                  Unsaved Cloud Changes — Online Sync
+                </h3>
+              </div>
+              {!closeSyncPrompt.syncing && (
+                <button
+                  type="button"
+                  onClick={() => setCloseSyncPrompt((p) => ({ ...p, open: false, error: '' }))}
+                  className="text-slate-300 hover:text-white p-1"
+                  aria-label="Cancel close"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p className="font-medium text-slate-800 leading-relaxed">
+                Aapne naye data changes kiye hain jo abhi Cloud par sync nahi hue hain. Kya aap{' '}
+                {closeSyncPrompt.source === 'exe' ? 'app close' : 'exit'} karne se pehle online sync karna chahte hain?
+              </p>
+
+              <p className="text-[11px] text-slate-500">
+                {closeSyncPrompt.source === 'exe'
+                  ? 'Local PC par saara data already safe hai. Online sync karne se Web aur Principal phone par bhi latest data update ho jayega.'
+                  : 'Online sync karne par Web aur Windows EXE par bhi yeh naye changes save ho jayenge.'}
+              </p>
+
+              {closeSyncPrompt.status && (
+                <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 flex items-center gap-2 font-medium">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{closeSyncPrompt.status}</span>
+                </div>
+              )}
+
+              {closeSyncPrompt.error && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 break-words">
+                  {closeSyncPrompt.error}
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={closeSyncPrompt.syncing}
+                onClick={() => setCloseSyncPrompt((p) => ({ ...p, open: false, error: '' }))}
+                className="px-3.5 py-2 border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold rounded-lg disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={closeSyncPrompt.syncing}
+                onClick={handleClosePromptExitWithoutSync}
+                className="px-3.5 py-2 border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold rounded-lg disabled:opacity-50"
+              >
+                {closeSyncPrompt.source === 'exe' ? 'Close Without Sync' : 'Exit Without Sync'}
+              </button>
+              <button
+                type="button"
+                disabled={closeSyncPrompt.syncing}
+                onClick={handleClosePromptSyncAndExit}
+                className="px-4 py-2 bg-[#0B1F3A] hover:bg-[#132D52] text-[#F4C44E] text-xs font-bold rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {closeSyncPrompt.syncing ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CloudUpload className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {closeSyncPrompt.syncing
+                    ? 'Syncing...'
+                    : closeSyncPrompt.source === 'exe'
+                    ? 'Sync Online & Close'
+                    : 'Sync Online & Exit'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

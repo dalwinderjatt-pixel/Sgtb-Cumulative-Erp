@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist-electron/main.cjs",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "node server.ts",
     "build": "vite build",
     "start": "node server.ts",
     "preview": "vite preview",
@@ -13,7 +13,7 @@
     "lint": "tsc --noEmit",
     "electron:typecheck": "tsc -p electron/tsconfig.json --noEmit",
     "electron:compile": "node scripts/build-electron.mjs",
-    "electron:dev": "concurrently \"npm run dev\" \"wait-on http://localhost:3000 && npm run electron:compile && cross-env ELECTRON_DEV_URL=http://localhost:3000 electron .\"",
+    "electron:dev": "concurrently \"npx tsx server.ts\" \"wait-on http://localhost:3000 && npm run electron:compile && cross-env ELECTRON_DEV_URL=http://localhost:3000 electron .\"",
     "electron:build": "npm run build && npm run electron:compile && electron-builder --win nsis --x64 --config electron-builder.yml --publish never",
     "electron:build:dir": "npm run build && npm run electron:compile && electron-builder --win --x64 --dir --config electron-builder.yml"
   },

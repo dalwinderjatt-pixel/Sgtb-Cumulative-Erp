@@ -9,6 +9,7 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+  - firebase-applet-config.json
   - "!node_modules/**"
   - "!dist/assets/aistudio/**"
   - "!Bhullar5/**"

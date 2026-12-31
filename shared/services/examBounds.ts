@@ -3,6 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 export interface ResolvedExamSubjectBounds {
   maxMarks: number;
   passingMarks: number;
+  theoryMaxMarks: number | null;
+  practicalMaxMarks: number | null;
   passingPct: number;
   isApplicable: boolean;
   isCustom: boolean;
@@ -23,21 +25,41 @@ export interface ExamSubjectConfigRow {
   subjectId: number;
   maxMarks: number;
   passingMarks: number;
+  theoryMaxMarks?: number | null;
+  practicalMaxMarks?: number | null;
   isApplicable: number;
 }
 
 export function resolveBoundsFromConfig(
   exam: { id?: number; maxMarks: number; passingMarks?: number; isActive?: number } | undefined,
   allocMaxMarks: number | undefined,
-  customCfg: { maxMarks: number; passingMarks: number; isApplicable: number } | undefined
+  customCfg:
+    | {
+        maxMarks: number;
+        passingMarks: number;
+        theoryMaxMarks?: number | null;
+        practicalMaxMarks?: number | null;
+        isApplicable: number;
+      }
+    | undefined
 ): ResolvedExamSubjectBounds {
   const examIsActive = exam ? Boolean(exam.isActive ?? 1) : true;
   if (customCfg) {
     const maxM = Number(customCfg.maxMarks);
     const passM = Number(customCfg.passingMarks);
+    const tMax =
+      customCfg.theoryMaxMarks !== null && customCfg.theoryMaxMarks !== undefined
+        ? Number(customCfg.theoryMaxMarks)
+        : null;
+    const pMax =
+      customCfg.practicalMaxMarks !== null && customCfg.practicalMaxMarks !== undefined
+        ? Number(customCfg.practicalMaxMarks)
+        : null;
     return {
       maxMarks: maxM,
       passingMarks: passM,
+      theoryMaxMarks: tMax,
+      practicalMaxMarks: pMax,
       passingPct: maxM > 0 ? (passM / maxM) * 100 : 33,
       isApplicable: Boolean(customCfg.isApplicable),
       isCustom: true,
@@ -60,6 +82,8 @@ export function resolveBoundsFromConfig(
   return {
     maxMarks: defaultMax,
     passingMarks: defaultPassing,
+    theoryMaxMarks: null,
+    practicalMaxMarks: null,
     passingPct: defaultMax > 0 ? (defaultPassing / defaultMax) * 100 : 33,
     isApplicable: true,
     isCustom: false,
@@ -106,8 +130,8 @@ export class ExamSchemeLookup {
     }
 
     const cfgSql = classId
-      ? 'SELECT exam_id AS examId, class_id AS classId, subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ? AND class_id = ?'
-      : 'SELECT exam_id AS examId, class_id AS classId, subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ?';
+      ? 'SELECT exam_id AS examId, class_id AS classId, subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks, theory_max_marks AS theoryMaxMarks, practical_max_marks AS practicalMaxMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ? AND class_id = ?'
+      : 'SELECT exam_id AS examId, class_id AS classId, subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks, theory_max_marks AS theoryMaxMarks, practical_max_marks AS practicalMaxMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ?';
     const cfgs = (classId
       ? this.db.prepare(cfgSql).all(sessionId, classId)
       : this.db.prepare(cfgSql).all(sessionId)) as unknown as ExamSubjectConfigRow[];

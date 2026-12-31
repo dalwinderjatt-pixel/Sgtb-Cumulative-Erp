@@ -283,6 +283,11 @@ export const CloudSyncPanel: React.FC<CloudSyncPanelProps> = ({
       const meta = await uploadFullCloudBackup(selectedSchoolId, exportData, (status) => {
         setBackupProgress(status);
       });
+      await erpRpc('cloud:markSynced', {
+        lastBackupId: meta.backupId,
+        lastSyncedAt: Date.now(),
+        schoolId: selectedSchoolId,
+      }).catch(() => {});
       if (isSuperAdmin && !institutes.some((i) => i.schoolId === selectedSchoolId)) {
         setInstitutes((prev) => [
           ...prev,
@@ -325,6 +330,11 @@ export const CloudSyncPanel: React.FC<CloudSyncPanelProps> = ({
         ...downloaded,
         preserveCurrentSettings: preserveSettingsOnRestore,
       });
+      await erpRpc('cloud:markSynced', {
+        lastBackupId: backupId,
+        lastSyncedAt: Date.now(),
+        schoolId: selectedSchoolId,
+      }).catch(() => {});
       setMsg(res.message || 'Cloud backup restored successfully.');
       onBackupRestored?.();
     } catch (e) {

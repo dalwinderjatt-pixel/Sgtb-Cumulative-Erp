@@ -1225,6 +1225,12 @@ export class OperationsService {
   ];
 
   private static readonly MAX_CLOUD_FIELD_BYTES = 80000;
+  private static readonly MAX_PROFILE_MEDIA_RAW_BYTES = 5_000_000;
+  private static readonly PROFILE_MEDIA_COLUMNS = new Set([
+    'logo_data',
+    'building_image_data',
+    'principal_photo_data',
+  ]);
 
   exportFullDatabaseForCloud() {
     const tables: Record<string, Array<Record<string, any>>> = {};
@@ -1236,7 +1242,12 @@ export class OperationsService {
       const cleanRows = rawRows.map((row) => {
         const out: Record<string, any> = {};
         for (const [k, v] of Object.entries(row)) {
-          if (typeof v === 'string' && v.length > OperationsService.MAX_CLOUD_FIELD_BYTES) {
+          const isProfileMedia =
+            table === 'school_profile' && OperationsService.PROFILE_MEDIA_COLUMNS.has(k);
+          const maxLen = isProfileMedia
+            ? OperationsService.MAX_PROFILE_MEDIA_RAW_BYTES
+            : OperationsService.MAX_CLOUD_FIELD_BYTES;
+          if (typeof v === 'string' && v.length > maxLen) {
             // Skip oversized base64 blobs so Firestore documents stay safely under the 1 MB limit
             out[k] = '';
             strippedMediaCount += 1;
@@ -1303,6 +1314,10 @@ export class OperationsService {
     const preservedTableNames = preserveSettings
       ? new Set<string>(['school_profile', 'app_settings', 'role_permissions'])
       : new Set<string>();
+    // Fast auto-sync backups omit marks_audit_log to save upload time; keep local audit history intact if absent
+    if (!Object.prototype.hasOwnProperty.call(payload.tables, 'marks_audit_log')) {
+      preservedTableNames.add('marks_audit_log');
+    }
 
     // Always create a local safety snapshot before overwriting local database contents
     const safetyBackup = this.createBackup('Pre-Update', user);

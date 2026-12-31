@@ -1,4 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  filterExamsForClass,
+  isClass10,
+  isExamApplicableToClass,
+  isPreboardExam,
+  normalizeExamScope,
+  pickEquivalentExamId,
+  resolveExamApplicableScope,
+} from '../config/exams.ts';
 import type { CoreService } from './coreService.ts';
 import { ExamSchemeLookup, resolveBoundsFromConfig, syncMarksEntriesMaxMarks } from './examBounds.ts';
 
@@ -43,6 +52,7 @@ export class AcademicsService {
       passingMarks: number;
       weightage: number;
       sortOrder: number;
+      applicableClasses?: string;
       isActive?: number;
     },
     user: string
@@ -53,11 +63,14 @@ export class AcademicsService {
     if (payload.passingMarks > payload.maxMarks) {
       throw new Error('Passing marks cannot exceed maximum marks.');
     }
+    const scope =
+      normalizeExamScope(payload.applicableClasses) ||
+      resolveExamApplicableScope({ code: payload.code, name: payload.name });
 
     if (payload.id) {
       this.db
         .prepare(
-          `UPDATE exam_types SET name=?, code=?, exam_date=?, max_marks=?, passing_marks=?, weightage=?, sort_order=?, is_active=? WHERE id=?`
+          `UPDATE exam_types SET name=?, code=?, exam_date=?, max_marks=?, passing_marks=?, weightage=?, sort_order=?, applicable_classes=?, is_active=? WHERE id=?`
         )
         .run(
           payload.name,
@@ -67,14 +80,15 @@ export class AcademicsService {
           payload.passingMarks,
           payload.weightage,
           payload.sortOrder,
+          scope,
           payload.isActive ?? 1,
           payload.id
         );
     } else {
       this.db
         .prepare(
-          `INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, is_active)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
+          `INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, applicable_classes, is_active)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
         )
         .run(
           payload.sessionId,
@@ -84,7 +98,8 @@ export class AcademicsService {
           payload.maxMarks,
           payload.passingMarks,
           payload.weightage,
-          payload.sortOrder
+          payload.sortOrder,
+          scope
         );
     }
 
@@ -98,20 +113,32 @@ export class AcademicsService {
       ? syncMarksEntriesMaxMarks(this.db, targetSessionId, payload.id ? { examId: payload.id } : undefined)
       : { updated: 0 };
 
-    const totalWeightRow = this.db
-      .prepare('SELECT COALESCE(SUM(weightage), 0) AS totalW FROM exam_types WHERE session_id = ? AND is_active = 1')
-      .get(targetSessionId) as { totalW: number };
+    const activeExams = targetSessionId
+      ? (this.db
+          .prepare(
+            "SELECT code, name, weightage, COALESCE(applicable_classes, 'ALL') AS applicableClasses FROM exam_types WHERE session_id = ? AND is_active = 1"
+          )
+          .all(targetSessionId) as Array<{ code: string; name: string; weightage: number; applicableClasses: string }>)
+      : [];
+    const regularWeight = activeExams
+      .filter((e) => resolveExamApplicableScope(e) !== 'BOARD_10_12')
+      .reduce((s, e) => s + Number(e.weightage || 0), 0);
+    const boardWeight = activeExams
+      .filter((e) => resolveExamApplicableScope(e) !== 'NON_BOARD')
+      .reduce((s, e) => s + Number(e.weightage || 0), 0);
 
     this.core.logAudit(
       'Exams',
       'SAVE_EXAM',
       payload.code,
-      `Saved exam ${payload.name} (max ${payload.maxMarks}, pass ${payload.passingMarks}, weightage ${payload.weightage}%; synced ${synced.updated} marks rows)`,
+      `Saved exam ${payload.name} (${scope}, max ${payload.maxMarks}, pass ${payload.passingMarks}, weightage ${payload.weightage}%; synced ${synced.updated} marks rows)`,
       user
     );
     return {
-      totalActiveWeightage: Number(totalWeightRow.totalW),
-      isWeightageBalanced: Math.abs(Number(totalWeightRow.totalW) - 100) < 0.01,
+      totalActiveWeightage: regularWeight,
+      regularWeightage: regularWeight,
+      boardWeightage: boardWeight,
+      isWeightageBalanced: Math.abs(regularWeight - 100) < 0.01 && Math.abs(boardWeight - 100) < 0.01,
       syncedMarksRows: synced.updated,
     };
   }
@@ -179,6 +206,8 @@ export class AcademicsService {
       ['HY', 80, 27],
       ['UT2', 20, 7],
       ['ANN', 80, 27],
+      ['PB1', 100, 33],
+      ['PB2', 100, 33],
     ];
     const upd = this.db.prepare(
       'UPDATE exam_types SET max_marks = ?, passing_marks = ? WHERE session_id = ? AND UPPER(code) = ?'
@@ -198,7 +227,7 @@ export class AcademicsService {
       'Exams',
       'APPLY_STANDARD_MARKS',
       String(sessionId),
-      `Set default exam max marks to UT-I (20), Half Yearly (80), UT-II (20), Annual (80); synced ${synced.updated} marks rows`,
+      `Set default exam max marks: UT-I (20), Half Yearly (80), UT-II (20), Annual (80), Preboard I (80 Th + 20 Pr = 100), Preboard II (80 Th + 20 Pr = 100); synced ${synced.updated} marks rows`,
       user
     );
     return { ok: true, syncedMarksRows: synced.updated };
@@ -213,6 +242,8 @@ export class AcademicsService {
         examId: number;
         maxMarks: number;
         passingMarks: number;
+        theoryMaxMarks?: number | null;
+        practicalMaxMarks?: number | null;
         isApplicable?: boolean;
       }>;
     },
@@ -227,20 +258,37 @@ export class AcademicsService {
       if (Number.isNaN(passM) || passM < 0 || passM > maxM) {
         throw new Error(`Passing marks (${passM}) must be between 0 and maximum marks (${maxM}).`);
       }
+      const hasTh = entry.theoryMaxMarks !== undefined && entry.theoryMaxMarks !== null;
+      const hasPr = entry.practicalMaxMarks !== undefined && entry.practicalMaxMarks !== null;
+      if (hasTh || hasPr) {
+        const thM = hasTh ? Number(entry.theoryMaxMarks) : 0;
+        const prM = hasPr ? Number(entry.practicalMaxMarks) : 0;
+        if (Number.isNaN(thM) || thM < 0 || Number.isNaN(prM) || prM < 0) {
+          throw new Error('Theory and Practical maximum marks must be non-negative numbers.');
+        }
+        if (Math.abs(thM + prM - maxM) > 0.01) {
+          throw new Error(`Theory (${thM}) + Practical (${prM}) must equal Maximum marks (${maxM}).`);
+        }
+      }
     }
 
     const upsert = this.db.prepare(`
-      INSERT INTO exam_subject_config (session_id, exam_id, class_id, subject_id, max_marks, passing_marks, is_applicable)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO exam_subject_config (session_id, exam_id, class_id, subject_id, max_marks, passing_marks, theory_max_marks, practical_max_marks, is_applicable)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id, exam_id, class_id, subject_id) DO UPDATE SET
         max_marks = excluded.max_marks,
         passing_marks = excluded.passing_marks,
+        theory_max_marks = excluded.theory_max_marks,
+        practical_max_marks = excluded.practical_max_marks,
         is_applicable = excluded.is_applicable
     `);
 
     this.db.exec('BEGIN TRANSACTION;');
     try {
       for (const entry of payload.entries) {
+        const hasSplit =
+          (entry.theoryMaxMarks !== undefined && entry.theoryMaxMarks !== null) ||
+          (entry.practicalMaxMarks !== undefined && entry.practicalMaxMarks !== null);
         upsert.run(
           payload.sessionId,
           entry.examId,
@@ -248,6 +296,8 @@ export class AcademicsService {
           entry.subjectId,
           Number(entry.maxMarks),
           Number(entry.passingMarks),
+          hasSplit ? Number(entry.theoryMaxMarks ?? 0) : null,
+          hasSplit ? Number(entry.practicalMaxMarks ?? 0) : null,
           entry.isApplicable === false ? 0 : 1
         );
       }
@@ -293,13 +343,15 @@ export class AcademicsService {
     }
     const sourceRows = this.db
       .prepare(
-        'SELECT exam_id AS examId, subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ? AND class_id = ?'
+        'SELECT exam_id AS examId, subject_id AS subjectId, max_marks AS maxMarks, passing_marks AS passingMarks, theory_max_marks AS theoryMaxMarks, practical_max_marks AS practicalMaxMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ? AND class_id = ?'
       )
       .all(payload.sessionId, payload.fromClassId) as Array<{
       examId: number;
       subjectId: number;
       maxMarks: number;
       passingMarks: number;
+      theoryMaxMarks: number | null;
+      practicalMaxMarks: number | null;
       isApplicable: number;
     }>;
 
@@ -312,11 +364,13 @@ export class AcademicsService {
     );
 
     const upsert = this.db.prepare(`
-      INSERT INTO exam_subject_config (session_id, exam_id, class_id, subject_id, max_marks, passing_marks, is_applicable)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO exam_subject_config (session_id, exam_id, class_id, subject_id, max_marks, passing_marks, theory_max_marks, practical_max_marks, is_applicable)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id, exam_id, class_id, subject_id) DO UPDATE SET
         max_marks = excluded.max_marks,
         passing_marks = excluded.passing_marks,
+        theory_max_marks = excluded.theory_max_marks,
+        practical_max_marks = excluded.practical_max_marks,
         is_applicable = excluded.is_applicable
     `);
 
@@ -325,7 +379,17 @@ export class AcademicsService {
     try {
       for (const r of sourceRows) {
         if (!targetAllocSubjects.has(r.subjectId)) continue;
-        upsert.run(payload.sessionId, r.examId, payload.toClassId, r.subjectId, r.maxMarks, r.passingMarks, r.isApplicable);
+        upsert.run(
+          payload.sessionId,
+          r.examId,
+          payload.toClassId,
+          r.subjectId,
+          r.maxMarks,
+          r.passingMarks,
+          r.theoryMaxMarks ?? null,
+          r.practicalMaxMarks ?? null,
+          r.isApplicable
+        );
         copied++;
       }
       this.db.exec('COMMIT;');
@@ -352,14 +416,27 @@ export class AcademicsService {
     subjectId: number,
     exam: { id: number; maxMarks: number; passingMarks?: number } | undefined,
     allocMaxMarks?: number
-  ): { maxMarks: number; passingMarks: number; isApplicable: boolean; isCustom: boolean } {
+  ): {
+    maxMarks: number;
+    passingMarks: number;
+    theoryMaxMarks: number | null;
+    practicalMaxMarks: number | null;
+    isApplicable: boolean;
+    isCustom: boolean;
+  } {
     const custom = exam
       ? (this.db
           .prepare(
-            'SELECT max_marks AS maxMarks, passing_marks AS passingMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ? AND exam_id = ? AND class_id = ? AND subject_id = ? LIMIT 1'
+            'SELECT max_marks AS maxMarks, passing_marks AS passingMarks, theory_max_marks AS theoryMaxMarks, practical_max_marks AS practicalMaxMarks, is_applicable AS isApplicable FROM exam_subject_config WHERE session_id = ? AND exam_id = ? AND class_id = ? AND subject_id = ? LIMIT 1'
           )
           .get(sessionId, exam.id, classId, subjectId) as
-          | { maxMarks: number; passingMarks: number; isApplicable: number }
+          | {
+              maxMarks: number;
+              passingMarks: number;
+              theoryMaxMarks: number | null;
+              practicalMaxMarks: number | null;
+              isApplicable: number;
+            }
           | undefined)
       : undefined;
 
@@ -367,6 +444,8 @@ export class AcademicsService {
     return {
       maxMarks: resolved.maxMarks,
       passingMarks: resolved.passingMarks,
+      theoryMaxMarks: resolved.theoryMaxMarks,
+      practicalMaxMarks: resolved.practicalMaxMarks,
       isApplicable: resolved.isApplicable,
       isCustom: resolved.isCustom,
     };
@@ -390,13 +469,24 @@ export class AcademicsService {
     );
     const defaultMax = bound.maxMarks;
     const defaultPassing = bound.passingMarks;
+    const isPreboard = isPreboardExam(exam);
+    const defaultTheoryMax = defaultMax === 100 ? 80 : Math.round(defaultMax * 0.8);
+    const theoryMaxMarks =
+      bound.theoryMaxMarks !== null && bound.theoryMaxMarks !== undefined
+        ? bound.theoryMaxMarks
+        : defaultTheoryMax;
+    const practicalMaxMarks =
+      bound.practicalMaxMarks !== null && bound.practicalMaxMarks !== undefined
+        ? bound.practicalMaxMarks
+        : Math.max(0, defaultMax - theoryMaxMarks);
     const passingPctThreshold = defaultMax > 0 ? (defaultPassing / defaultMax) * 100 : 33;
 
     const students = this.db
       .prepare(
         `SELECT s.id AS studentId, s.student_code AS studentCode, s.roll_no AS rollNo, s.name AS studentName,
                 s.father_name AS fatherName, COALESCE(s.stream_group, '') AS streamGroup, m.id AS markId, m.max_marks AS maxMarks,
-                m.marks_obtained AS marksObtained, COALESCE(m.result_code, 'NUMERIC') AS resultCode,
+                m.marks_obtained AS marksObtained, m.theory_marks AS theoryMarks, m.practical_marks AS practicalMarks,
+                COALESCE(m.result_code, 'NUMERIC') AS resultCode,
                 COALESCE(m.remarks, '') AS remarks, COALESCE(m.is_locked, 0) AS isLocked,
                 m.updated_by AS updatedBy, m.updated_at AS updatedAt
          FROM students s
@@ -452,6 +542,9 @@ export class AcademicsService {
 
     return {
       exam,
+      isPreboard,
+      theoryMaxMarks,
+      practicalMaxMarks,
       defaultMaxMarks: defaultMax,
       defaultPassingMarks: defaultPassing,
       isCustomRule: bound.isCustom,
@@ -472,14 +565,49 @@ export class AcademicsService {
       subjectId: number;
       maxMarks: number;
       allowNegative?: boolean;
-      entries: Array<{ studentId: number; marksObtained: number | null; resultCode: string; remarks?: string }>;
+      entries: Array<{
+        studentId: number;
+        marksObtained: number | null;
+        theoryMarks?: number | null;
+        practicalMarks?: number | null;
+        resultCode: string;
+        remarks?: string;
+      }>;
     },
     user: string
   ) {
-    const exam = this.db.prepare('SELECT is_locked FROM exam_types WHERE id = ?').get(payload.examId) as { is_locked: number } | undefined;
+    const exam = this.db
+      .prepare('SELECT is_locked, name, code FROM exam_types WHERE id = ?')
+      .get(payload.examId) as { is_locked: number; name: string; code: string } | undefined;
     if (exam?.is_locked === 1) {
       throw new Error('Marks entry is locked for this exam. Request Principal/Admin unlock first.');
     }
+
+    const examFull = this.db
+      .prepare('SELECT id, is_locked, name, code, max_marks AS maxMarks, passing_marks AS passingMarks FROM exam_types WHERE id = ?')
+      .get(payload.examId) as { id: number; is_locked: number; name: string; code: string; maxMarks: number; passingMarks: number } | undefined;
+    const allocForSave = this.db
+      .prepare('SELECT max_marks AS maxMarks FROM class_subject_allocations WHERE session_id=? AND class_id=? AND subject_id=? LIMIT 1')
+      .get(payload.sessionId, payload.classId, payload.subjectId) as { maxMarks: number } | undefined;
+    const boundForSave = this.resolveExamSubjectBounds(
+      payload.sessionId,
+      payload.classId,
+      payload.subjectId,
+      examFull,
+      allocForSave?.maxMarks
+    );
+    const isPreboard = isPreboardExam(exam);
+    const effectiveTotalMax = Number(payload.maxMarks || boundForSave.maxMarks || 100);
+    const theoryMax =
+      boundForSave.theoryMaxMarks !== null && boundForSave.theoryMaxMarks !== undefined
+        ? boundForSave.theoryMaxMarks
+        : effectiveTotalMax === 100
+        ? 80
+        : Math.round(effectiveTotalMax * 0.8);
+    const practicalMax =
+      boundForSave.practicalMaxMarks !== null && boundForSave.practicalMaxMarks !== undefined
+        ? boundForSave.practicalMaxMarks
+        : Math.max(0, effectiveTotalMax - theoryMax);
 
     const validCodes = new Set(
       (this.db.prepare("SELECT name FROM masters_meta WHERE master_type = 'result_code' AND is_active = 1").all() as Array<{ name: string }>).map(
@@ -493,16 +621,38 @@ export class AcademicsService {
       if (!validCodes.has(code)) {
         throw new Error(`Invalid result code: ${code}`);
       }
-      if (code === 'NUMERIC' && entry.marksObtained !== null && entry.marksObtained !== undefined) {
-        const val = Number(entry.marksObtained);
-        if (Number.isNaN(val)) {
-          throw new Error('Invalid numeric marks value.');
+      if (code === 'NUMERIC') {
+        if (isPreboard && (entry.theoryMarks !== undefined || entry.practicalMarks !== undefined)) {
+          if (entry.theoryMarks !== null && entry.theoryMarks !== undefined) {
+            const tv = Number(entry.theoryMarks);
+            if (Number.isNaN(tv) || (!payload.allowNegative && tv < 0)) {
+              throw new Error('Theory marks must be a valid non-negative number.');
+            }
+            if (tv > theoryMax) {
+              throw new Error(`Theory marks (${tv}) cannot exceed ${theoryMax}.`);
+            }
+          }
+          if (entry.practicalMarks !== null && entry.practicalMarks !== undefined) {
+            const pv = Number(entry.practicalMarks);
+            if (Number.isNaN(pv) || (!payload.allowNegative && pv < 0)) {
+              throw new Error('Practical/IA marks must be a valid non-negative number.');
+            }
+            if (pv > practicalMax) {
+              throw new Error(`Practical/IA marks (${pv}) cannot exceed ${practicalMax}.`);
+            }
+          }
         }
-        if (!payload.allowNegative && val < 0) {
-          throw new Error('Negative marks are prohibited.');
-        }
-        if (val > payload.maxMarks) {
-          throw new Error(`Marks (${val}) cannot exceed maximum marks (${payload.maxMarks}).`);
+        if (entry.marksObtained !== null && entry.marksObtained !== undefined) {
+          const val = Number(entry.marksObtained);
+          if (Number.isNaN(val)) {
+            throw new Error('Invalid numeric marks value.');
+          }
+          if (!payload.allowNegative && val < 0) {
+            throw new Error('Negative marks are prohibited.');
+          }
+          if (val > payload.maxMarks) {
+            throw new Error(`Marks (${val}) cannot exceed maximum marks (${payload.maxMarks}).`);
+          }
         }
       }
     }
@@ -511,11 +661,13 @@ export class AcademicsService {
       'SELECT id, marks_obtained, result_code, is_locked FROM marks_entries WHERE session_id=? AND exam_id=? AND subject_id=? AND student_id=?'
     );
     const upsert = this.db.prepare(`
-      INSERT INTO marks_entries (session_id, exam_id, class_id, section_id, subject_id, student_id, max_marks, marks_obtained, result_code, remarks, is_locked, updated_by, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, datetime('now'))
+      INSERT INTO marks_entries (session_id, exam_id, class_id, section_id, subject_id, student_id, max_marks, marks_obtained, theory_marks, practical_marks, result_code, remarks, is_locked, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, datetime('now'))
       ON CONFLICT(session_id, exam_id, subject_id, student_id) DO UPDATE SET
         max_marks = excluded.max_marks,
         marks_obtained = excluded.marks_obtained,
+        theory_marks = excluded.theory_marks,
+        practical_marks = excluded.practical_marks,
         result_code = excluded.result_code,
         remarks = excluded.remarks,
         updated_by = excluded.updated_by,
@@ -530,11 +682,23 @@ export class AcademicsService {
     try {
       for (const entry of payload.entries) {
         const code = (entry.resultCode || 'NUMERIC').toUpperCase();
-        // Keep blank marks as NULL, NEVER coerce to 0!
-        const numericMark =
-          code === 'NUMERIC' && entry.marksObtained !== null && entry.marksObtained !== undefined
-            ? Number(entry.marksObtained)
-            : null;
+        let theoryNum: number | null = null;
+        let pracNum: number | null = null;
+        let numericMark: number | null = null;
+
+        if (code === 'NUMERIC') {
+          if (isPreboard && (entry.theoryMarks !== undefined || entry.practicalMarks !== undefined)) {
+            theoryNum = entry.theoryMarks !== null && entry.theoryMarks !== undefined ? Number(entry.theoryMarks) : null;
+            pracNum = entry.practicalMarks !== null && entry.practicalMarks !== undefined ? Number(entry.practicalMarks) : null;
+            if (theoryNum !== null || pracNum !== null) {
+              numericMark = Number(((theoryNum ?? 0) + (pracNum ?? 0)).toFixed(2));
+            } else if (entry.marksObtained !== null && entry.marksObtained !== undefined) {
+              numericMark = Number(entry.marksObtained);
+            }
+          } else if (entry.marksObtained !== null && entry.marksObtained !== undefined) {
+            numericMark = Number(entry.marksObtained);
+          }
+        }
 
         const prev = getPrev.get(payload.sessionId, payload.examId, payload.subjectId, entry.studentId) as any;
         if (prev?.is_locked === 1) {
@@ -550,6 +714,8 @@ export class AcademicsService {
           entry.studentId,
           payload.maxMarks,
           numericMark,
+          theoryNum,
+          pracNum,
           code,
           entry.remarks ?? '',
           user
@@ -589,18 +755,42 @@ export class AcademicsService {
     examMode: 'SINGLE' | 'HALF_YEARLY_CONSOLIDATED' | 'ANNUAL_CONSOLIDATED';
     examId?: number;
   }) {
-    const exams = this.db
-      .prepare('SELECT id, name, code, weightage, max_marks AS maxMarks, passing_marks AS passingMarks, sort_order FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order')
-      .all(filters.sessionId) as Array<{ id: number; name: string; code: string; weightage: number; maxMarks: number; passingMarks: number }>;
+    const clsObj = this.db.prepare('SELECT id, name, code FROM classes WHERE id = ?').get(filters.classId) as
+      | { id: number; name: string; code: string }
+      | undefined;
+
+    const allActiveExams = (
+      this.db
+        .prepare(
+          `SELECT id, name, code, weightage, max_marks AS maxMarks, passing_marks AS passingMarks, sort_order AS sortOrder,
+                  COALESCE(applicable_classes, 'ALL') AS applicableClasses
+           FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order`
+        )
+        .all(filters.sessionId) as Array<{
+        id: number;
+        name: string;
+        code: string;
+        weightage: number;
+        maxMarks: number;
+        passingMarks: number;
+        sortOrder: number;
+        applicableClasses: string;
+      }>
+    ).map((ex) => ({ ...ex, applicableClasses: resolveExamApplicableScope(ex) }));
+
+    const exams = filterExamsForClass(allActiveExams, clsObj);
 
     let targetExams: typeof exams = [];
     if (filters.examMode === 'HALF_YEARLY_CONSOLIDATED') {
-      targetExams = exams.filter((e) => e.code === 'UT1' || e.code === 'HY');
+      targetExams = exams.filter((e) => ['UT1', 'HY'].includes(String(e.code || '').toUpperCase()));
       if (targetExams.length === 0) targetExams = exams.slice(0, 2);
     } else if (filters.examMode === 'ANNUAL_CONSOLIDATED') {
       targetExams = exams;
     } else {
-      const found = exams.find((e) => e.id === filters.examId) || exams[0];
+      const targetId = filters.examId
+        ? pickEquivalentExamId(filters.examId, allActiveExams, clsObj)
+        : exams[0]?.id;
+      const found = exams.find((e) => e.id === targetId) || exams[0];
       if (found) targetExams = [found];
     }
 
@@ -644,7 +834,9 @@ export class AcademicsService {
     const marksRows = this.db
       .prepare(
         `SELECT student_id AS studentId, exam_id AS examId, subject_id AS subjectId,
-                max_marks AS maxMarks, marks_obtained AS marksObtained, result_code AS resultCode
+                max_marks AS maxMarks, marks_obtained AS marksObtained,
+                theory_marks AS theoryMarks, practical_marks AS practicalMarks,
+                result_code AS resultCode
          FROM marks_entries
          WHERE session_id = ? AND class_id = ?`
       )
@@ -654,6 +846,8 @@ export class AcademicsService {
       subjectId: number;
       maxMarks: number;
       marksObtained: number | null;
+      theoryMarks: number | null;
+      practicalMarks: number | null;
       resultCode: string;
     }>;
 
@@ -764,6 +958,8 @@ export class AcademicsService {
             configuredMaxMarks: configuredMax,
             configuredPassingMarks: configuredPass,
             marksObtained: obtained,
+            theoryMarks: isApplicable && m ? m.theoryMarks : null,
+            practicalMarks: isApplicable && m ? m.practicalMarks : null,
             resultCode: code,
             weightedMarks: Number(weightShare.toFixed(2)),
           };
@@ -853,6 +1049,7 @@ export class AcademicsService {
           : null;
         const displaySubjectName = chosenThirdLang || sub.subjectName;
 
+        const singleEb = filters.examMode === 'SINGLE' ? examBreakdown[0] : null;
         return {
           subjectId: sub.subjectId,
           subjectName: sub.subjectName,
@@ -860,18 +1057,55 @@ export class AcademicsService {
           subjectCode: sub.subjectCode,
           maxMarks: finalSubMax,
           marksObtained: hasValidNumeric ? Number(subObtained.toFixed(1)) : null,
+          theoryMarks: singleEb ? singleEb.theoryMarks : null,
+          practicalMarks: singleEb ? singleEb.practicalMarks : null,
           weightedMarks: hasValidNumeric ? Number(normalizedWeighted.toFixed(2)) : null,
           percentage: hasValidNumeric ? Number(pct.toFixed(1)) : null,
           grade,
           result: subResult,
+          isAdditional: false,
           examBreakdown,
         };
       });
 
+      const isPreboardSingle =
+        filters.examMode === 'SINGLE' && targetExams.length === 1 && isPreboardExam(targetExams[0]);
+      const applyClass10BestOfFive =
+        isPreboardSingle && isClass10(clsObj) && subjectRows.filter((sr) => sr.result !== 'EX').length >= 6;
+
+      let effectiveSubjects = subjectRows.filter((sr) => sr.result !== 'EX');
+      if (applyClass10BestOfFive) {
+        // Rank by numeric obtained marks descending; absent/blank subjects sort last and become Additional
+        const scored = effectiveSubjects.map((sr, originalIdx) => ({
+          sr,
+          originalIdx,
+          score: sr.marksObtained !== null && sr.marksObtained !== undefined ? Number(sr.marksObtained) : -1,
+        }));
+        scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.originalIdx - b.originalIdx));
+        const additionalIds = new Set(scored.slice(5).map((x) => x.sr.subjectId));
+        for (const sr of subjectRows) {
+          sr.isAdditional = additionalIds.has(sr.subjectId);
+        }
+        effectiveSubjects = scored.slice(0, 5).map((x) => x.sr);
+
+        // Recompute totals, percentage (2 decimals), pass/fail strictly from Top 5 subjects
+        grandMax = effectiveSubjects.reduce((s, sr) => s + Number(sr.maxMarks || 0), 0);
+        grandObtained = effectiveSubjects.reduce((s, sr) => s + Number(sr.marksObtained ?? 0), 0);
+        grandWeightedMax = grandMax;
+        grandWeightedObtained = grandObtained;
+        failedSubjectsCount = effectiveSubjects.filter(
+          (sr) => sr.result === 'FAIL' || sr.result === 'FAIL (AB)'
+        ).length;
+      }
+
       const overallPct =
-        grandWeightedMax > 0 ? Number(((grandWeightedObtained / grandWeightedMax) * 100).toFixed(1)) : 0;
+        grandWeightedMax > 0
+          ? Number(((grandWeightedObtained / grandWeightedMax) * 100).toFixed(isPreboardSingle ? 2 : 1))
+          : 0;
       const overallGrade = this.core.resolveGrade(overallPct);
-      const activePassSubjects = subjectRows.filter((sr) => sr.result !== 'EX');
+      const activePassSubjects = applyClass10BestOfFive
+        ? effectiveSubjects
+        : subjectRows.filter((sr) => sr.result !== 'EX');
       const overallPassThreshold =
         activePassSubjects.length > 0 && filters.examMode === 'SINGLE' && targetExams[0]
           ? (() => {
@@ -890,6 +1124,10 @@ export class AcademicsService {
       const finalResult =
         anyPending && grandWeightedObtained === 0
           ? 'PENDING'
+          : isPreboardSingle
+          ? failedSubjectsCount === 0 && overallPct + 0.0001 >= overallPassThreshold
+            ? 'PASS'
+            : 'FAIL'
           : failedSubjectsCount === 0 && overallPct + 0.0001 >= overallPassThreshold
           ? 'PASS'
           : 'NEEDS IMPROVEMENT';
@@ -908,6 +1146,7 @@ export class AcademicsService {
       return {
         ...stu,
         subjects: subjectRows,
+        bestOfFiveApplied: applyClass10BestOfFive,
         totalMax: Number(grandWeightedMax.toFixed(1)),
         totalObtained: Number(grandWeightedObtained.toFixed(2)),
         rawTotalMax: grandMax,
@@ -997,9 +1236,18 @@ export class AcademicsService {
     sectionId?: number;
     selectedKeys: string[]; // e.g., ['EXAM_1', 'EXAM_2', 'HALF_YEARLY_CONSOLIDATED', 'ANNUAL_CONSOLIDATED']
   }) {
-    const exams = this.db
-      .prepare('SELECT id, name, code, weightage FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order')
-      .all(filters.sessionId) as Array<{ id: number; name: string; code: string; weightage: number }>;
+    const clsObj = this.db.prepare('SELECT id, name, code FROM classes WHERE id = ?').get(filters.classId) as
+      | { id: number; name: string; code: string }
+      | undefined;
+    const allExams = (
+      this.db
+        .prepare(
+          `SELECT id, name, code, weightage, COALESCE(applicable_classes, 'ALL') AS applicableClasses
+           FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order`
+        )
+        .all(filters.sessionId) as Array<{ id: number; name: string; code: string; weightage: number; applicableClasses: string }>
+    ).map((ex) => ({ ...ex, applicableClasses: resolveExamApplicableScope(ex) }));
+    const exams = filterExamsForClass(allExams, clsObj);
 
     const blocks: Array<{ key: string; label: string; data: ReturnType<AcademicsService['computeClassResults']> }> = [];
     for (const key of filters.selectedKeys) {
@@ -1130,15 +1378,33 @@ export class AcademicsService {
     weakThreshold?: number;
   }) {
     const threshold = filters.weakThreshold ?? 33;
-    const exams = this.db
-      .prepare('SELECT id, name, code, max_marks AS maxMarks, sort_order AS sortOrder FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order')
-      .all(filters.sessionId) as Array<{ id: number; name: string; code: string; maxMarks: number; sortOrder: number }>;
+    const allExamsRaw = (
+      this.db
+        .prepare(
+          `SELECT id, name, code, max_marks AS maxMarks, sort_order AS sortOrder,
+                  COALESCE(applicable_classes, 'ALL') AS applicableClasses
+           FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order`
+        )
+        .all(filters.sessionId) as Array<{ id: number; name: string; code: string; maxMarks: number; sortOrder: number; applicableClasses: string }>
+    ).map((ex) => ({ ...ex, applicableClasses: resolveExamApplicableScope(ex) }));
+
+    const classes = this.db
+      .prepare('SELECT id, name, code FROM classes WHERE is_active = 1 ORDER BY sort_order')
+      .all() as Array<{ id: number; name: string; code: string }>;
+    const classObjMap = new Map(classes.map((c) => [c.id, c]));
+    const selectedClassObj = filters.classId ? classObjMap.get(filters.classId) : undefined;
+    const exams = selectedClassObj ? filterExamsForClass(allExamsRaw, selectedClassObj) : allExamsRaw;
+    const examObjMap = new Map(allExamsRaw.map((e) => [e.id, e]));
+
     const examMode = filters.examMode || 'SINGLE';
     const examId = filters.examId || exams.find((e) => e.code === 'HY')?.id || exams[0]?.id || 0;
+    const selectedExamObj = allExamsRaw.find((e) => e.id === examId);
     const targetExamIds: number[] =
       examMode === 'HALF_YEARLY_CONSOLIDATED'
         ? (() => {
-            const hySet = exams.filter((e) => ['UT1', 'HY'].includes((e.code || '').toUpperCase())).map((e) => e.id);
+            const hySet = exams
+              .filter((e) => ['UT1', 'HY'].includes((e.code || '').toUpperCase()))
+              .map((e) => e.id);
             return hySet.length > 0 ? hySet : exams.slice(0, 2).map((e) => e.id);
           })()
         : examMode === 'ANNUAL_CONSOLIDATED'
@@ -1152,10 +1418,6 @@ export class AcademicsService {
         : examMode === 'ANNUAL_CONSOLIDATED'
         ? 'Annual Consolidated'
         : exams.find((e) => e.id === examId)?.name || 'Examination';
-
-    const classes = this.db
-      .prepare('SELECT id, name, code FROM classes WHERE is_active = 1 ORDER BY sort_order')
-      .all() as Array<{ id: number; name: string; code: string }>;
 
     const allStudentsPerf: any[] = [];
     const classPerformance: any[] = [];
@@ -1177,6 +1439,9 @@ export class AcademicsService {
 
     for (const cls of classes) {
       if (filters.classId && cls.id !== filters.classId) continue;
+      if (examMode === 'SINGLE' && selectedExamObj && !isExamApplicableToClass(selectedExamObj, cls)) {
+        continue;
+      }
       const res = this.computeClassResults({
         sessionId: filters.sessionId,
         classId: cls.id,
@@ -1430,6 +1695,7 @@ export class AcademicsService {
 
     for (const m of allSessionMarks) {
       if (!activeExamIdSet.has(m.examId)) continue;
+      if (!isExamApplicableToClass(examObjMap.get(m.examId), classObjMap.get(m.classId))) continue;
       if (!liveScheme.isOpted(m.studentId, m.subjectId)) continue;
       const bound = liveScheme.resolve(m.examId, m.classId, m.subjectId);
       if (!bound.isApplicable || bound.maxMarks <= 0) continue;
@@ -1581,19 +1847,51 @@ export class AcademicsService {
     }));
 
     const schoolExamMap = new Map(schoolExamRows.map((r) => [r.examId, r]));
-    let prevSchoolAvg: number | null = null;
-    let firstSchoolAvg: number | null = null;
+    let prevSchoolAllAvg: number | null = null;
+    let prevSchoolNonBoardAvg: number | null = null;
+    let prevSchoolBoardAvg: number | null = null;
+    let firstSchoolAllAvg: number | null = null;
+    let firstSchoolNonBoardAvg: number | null = null;
+    let firstSchoolBoardAvg: number | null = null;
+
     const schoolAverages = exams.map((ex) => {
       const rec = schoolExamMap.get(ex.id);
       const avg = rec?.avgPct !== undefined && rec?.avgPct !== null ? Number(rec.avgPct) : null;
-      if (avg !== null && firstSchoolAvg === null) firstSchoolAvg = avg;
-      const diffFromPrev = avg !== null && prevSchoolAvg !== null ? Number((avg - prevSchoolAvg).toFixed(1)) : null;
-      const diffFromFirst = avg !== null && firstSchoolAvg !== null ? Number((avg - firstSchoolAvg).toFixed(1)) : null;
-      if (avg !== null) prevSchoolAvg = avg;
+      const scope = ex.applicableClasses;
+      const prevCompare =
+        scope === 'NON_BOARD'
+          ? prevSchoolNonBoardAvg ?? prevSchoolAllAvg
+          : scope === 'BOARD_10_12'
+          ? prevSchoolBoardAvg ?? prevSchoolAllAvg
+          : prevSchoolAllAvg;
+      const firstCompare =
+        scope === 'NON_BOARD'
+          ? firstSchoolAllAvg ?? firstSchoolNonBoardAvg
+          : scope === 'BOARD_10_12'
+          ? firstSchoolAllAvg ?? firstSchoolBoardAvg
+          : firstSchoolAllAvg;
+
+      const diffFromPrev = avg !== null && prevCompare !== null ? Number((avg - prevCompare).toFixed(1)) : null;
+      const diffFromFirst = avg !== null && firstCompare !== null ? Number((avg - firstCompare).toFixed(1)) : null;
+      if (avg !== null) {
+        if (scope === 'ALL') {
+          if (firstSchoolAllAvg === null) firstSchoolAllAvg = avg;
+          prevSchoolAllAvg = avg;
+          prevSchoolNonBoardAvg = avg;
+          prevSchoolBoardAvg = avg;
+        } else if (scope === 'NON_BOARD') {
+          if (firstSchoolNonBoardAvg === null) firstSchoolNonBoardAvg = avg;
+          prevSchoolNonBoardAvg = avg;
+        } else if (scope === 'BOARD_10_12') {
+          if (firstSchoolBoardAvg === null) firstSchoolBoardAvg = avg;
+          prevSchoolBoardAvg = avg;
+        }
+      }
       return {
         examId: ex.id,
         examName: ex.name,
         examCode: ex.code,
+        applicableClasses: ex.applicableClasses,
         averagePct: avg,
         studentsCount: Number(rec?.studentsCount || 0),
         diffFromPrev,
@@ -1616,8 +1914,12 @@ export class AcademicsService {
         let firstVal: number | null = null;
         let lastVal: number | null = null;
         let hasAny = false;
-        const byExam: Record<number, { avgPct: number | null; diffFromPrev: number | null; studentsCount: number }> = {};
+        const byExam: Record<number, { avgPct: number | null; diffFromPrev: number | null; studentsCount: number; notApplicable?: boolean }> = {};
         for (const ex of exams) {
+          if (!isExamApplicableToClass(ex, cls)) {
+            byExam[ex.id] = { avgPct: null, diffFromPrev: null, studentsCount: 0, notApplicable: true };
+            continue;
+          }
           const entry = classExamLookup.get(`${cls.id}:${ex.id}`);
           const avg = entry?.avgPct ?? null;
           if (avg !== null) {
@@ -1795,9 +2097,18 @@ export class AcademicsService {
     const student = this.core.getStudentById(studentId);
     if (!student) throw new Error('Student not found');
 
-    const exams = this.db
-      .prepare('SELECT id, name, code, weightage FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order')
-      .all(sessionId) as Array<{ id: number; name: string; code: string; weightage: number }>;
+    const stuClassObj = this.db.prepare('SELECT id, name, code FROM classes WHERE id = ?').get(student.classId) as
+      | { id: number; name: string; code: string }
+      | undefined;
+    const allProgExams = (
+      this.db
+        .prepare(
+          `SELECT id, name, code, weightage, COALESCE(applicable_classes, 'ALL') AS applicableClasses
+           FROM exam_types WHERE session_id=? AND is_active=1 ORDER BY sort_order`
+        )
+        .all(sessionId) as Array<{ id: number; name: string; code: string; weightage: number; applicableClasses: string }>
+    ).map((ex) => ({ ...ex, applicableClasses: resolveExamApplicableScope(ex) }));
+    const exams = filterExamsForClass(allProgExams, stuClassObj);
 
     const examSeries = exams.map((ex) => {
       const res = this.computeClassResults({

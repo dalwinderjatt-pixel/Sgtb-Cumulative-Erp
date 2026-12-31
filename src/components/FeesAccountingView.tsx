@@ -27,6 +27,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { getExamScopeLabel } from '../../shared/config/exams';
 import { erpRpc } from '../services/apiClient';
 import { exportPrintPdf, exportRowsToExcel, openPrintPreview } from '../utils/excel';
 import { SchoolCrest } from './SchoolCrest';
@@ -52,6 +53,7 @@ interface FeesAccountingProps {
   sessionId: number;
   initialSubTab?: FeesAccountingSubTab;
   initialStudentId?: number | null;
+  navTick?: number;
   onSessionChange?: (sessionId: number) => void;
 }
 
@@ -88,6 +90,7 @@ export const FeesAccountingView: React.FC<FeesAccountingProps> = ({
   sessionId,
   initialSubTab = 'collect',
   initialStudentId = null,
+  navTick = 0,
   onSessionChange,
 }) => {
   const normalizeTab = (t?: FeesAccountingSubTab): FeesAccountingSubTab => {
@@ -99,7 +102,7 @@ export const FeesAccountingView: React.FC<FeesAccountingProps> = ({
   const [subTab, setSubTab] = useState<FeesAccountingSubTab>(normalizeTab(initialSubTab));
   useEffect(() => {
     setSubTab(normalizeTab(initialSubTab));
-  }, [initialSubTab]);
+  }, [initialSubTab, navTick]);
 
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -1955,6 +1958,9 @@ export const FeesAccountingView: React.FC<FeesAccountingProps> = ({
               {(masters?.exams || []).map((ex: any) => (
                 <option key={ex.id} value={ex.id}>
                   {ex.name}
+                  {ex.applicableClasses && ex.applicableClasses !== 'ALL'
+                    ? ` (${getExamScopeLabel(ex.applicableClasses)})`
+                    : ''}
                 </option>
               ))}
             </select>

@@ -727,20 +727,24 @@ export function seedDatabaseIfEmpty(db: DatabaseSync): void {
       insertMeta.run(mType, mName, mCode);
     }
 
-    // 11. Exam Types (UT-I 20 [10%], Half Yearly 80 [40%], UT-II 20 [10%], Annual 80 [40%])
-    const examSeeds: Array<[string, string, string, number, number, number, number]> = [
-      ['UT-I', 'UT1', '2026-07-20', 20, 7, 10, 1],
-      ['Half Yearly', 'HY', '2026-09-21', 80, 27, 40, 2],
-      ['UT-II', 'UT2', '2026-12-07', 20, 7, 10, 3],
-      ['Annual', 'ANN', '2027-02-22', 80, 27, 40, 4]
+    // 11. Exam Types:
+    // Regular (Nur–IX & XI): UT-I (20, 10%), Half Yearly (80, 40%), UT-II (20, 10%), Annual (80, 40%) = 100%
+    // Board (Class X & XII): UT-I (20, 10%), Half Yearly (80, 40%), Preboard I (80 Th + 20 Pr = 100, 10%), Preboard II (80 Th + 20 Pr = 100, 40%) = 100%
+    const examSeeds: Array<[string, string, string, number, number, number, number, string]> = [
+      ['UT-I', 'UT1', '2026-07-20', 20, 7, 10, 1, 'ALL'],
+      ['Half Yearly', 'HY', '2026-09-21', 80, 27, 40, 2, 'ALL'],
+      ['UT-II', 'UT2', '2026-12-07', 20, 7, 10, 3, 'NON_BOARD'],
+      ['Annual', 'ANN', '2027-02-22', 80, 27, 40, 4, 'NON_BOARD'],
+      ['Preboard I', 'PB1', '2026-12-07', 100, 33, 10, 5, 'BOARD_10_12'],
+      ['Preboard II', 'PB2', '2027-01-25', 100, 33, 40, 6, 'BOARD_10_12'],
     ];
     const insertExam = db.prepare(`
-      INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO exam_types (session_id, name, code, exam_date, max_marks, passing_marks, weightage, sort_order, applicable_classes)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const examMap = new Map<string, number>();
-    for (const [eName, eCode, eDate, maxM, passM, weight, sortOrd] of examSeeds) {
-      const res = insertExam.run(sessionId, eName, eCode, eDate, maxM, passM, weight, sortOrd);
+    for (const [eName, eCode, eDate, maxM, passM, weight, sortOrd, scope] of examSeeds) {
+      const res = insertExam.run(sessionId, eName, eCode, eDate, maxM, passM, weight, sortOrd, scope);
       examMap.set(eCode, Number(res.lastInsertRowid));
     }
 

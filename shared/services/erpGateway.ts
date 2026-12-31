@@ -82,6 +82,7 @@ export class ErpGateway {
       'users:getModuleConfig',
       'audit:list',
       'settings:exportBundle',
+      'cloud:getSyncState',
     ]);
 
     if (user.role === 'Principal' && !READ_ONLY_ACTIONS.has(action)) {
@@ -147,7 +148,8 @@ export class ErpGateway {
       );
     }
 
-    switch (action) {
+    const dispatchActionResult = (() => {
+      switch (action) {
       // ---- READ OPERATIONS ----
       case 'masters:getAll':
         return this.core.getAllMasters(payload?.sessionId);
@@ -213,6 +215,38 @@ export class ErpGateway {
         };
       case 'audit:list':
         return this.db.prepare('SELECT id, module, action, entity_id AS entityId, details, performed_by AS performedBy, created_at AS createdAt FROM audit_logs ORDER BY id DESC LIMIT 100').all();
+      case 'cloud:getSyncState': {
+        const syncRow = this.db
+          .prepare("SELECT setting_value_json FROM app_settings WHERE setting_key = 'cloud_sync_state'")
+          .get() as { setting_value_json?: string } | undefined;
+        const mutRow = this.db
+          .prepare("SELECT setting_value_json FROM app_settings WHERE setting_key = 'cloud_last_mutation_at'")
+          .get() as { setting_value_json?: string } | undefined;
+        let parsedSync: { lastBackupId?: string; lastSyncedAt?: number; schoolId?: string } = {};
+        try {
+          if (syncRow?.setting_value_json) parsedSync = JSON.parse(syncRow.setting_value_json);
+        } catch {
+          // ignore malformed setting
+        }
+        let lastLocalMutationAt = 0;
+        try {
+          if (mutRow?.setting_value_json) lastLocalMutationAt = Number(JSON.parse(mutRow.setting_value_json)) || 0;
+        } catch {
+          // ignore
+        }
+        const counts = {
+          studentCount: Number((this.db.prepare('SELECT COUNT(*) AS c FROM students').get() as any)?.c || 0),
+          marksCount: Number((this.db.prepare('SELECT COUNT(*) AS c FROM marks_entries').get() as any)?.c || 0),
+          feeTxCount: Number((this.db.prepare('SELECT COUNT(*) AS c FROM fee_transactions').get() as any)?.c || 0),
+        };
+        return {
+          lastBackupId: parsedSync.lastBackupId || '',
+          lastSyncedAt: Number(parsedSync.lastSyncedAt || 0),
+          schoolId: parsedSync.schoolId || '',
+          lastLocalMutationAt,
+          ...counts,
+        };
+      }
 
       // ---- WRITE / MUTATION OPERATIONS ----
       case 'masters:saveProfile':
@@ -411,6 +445,23 @@ export class ErpGateway {
         requireAdmin();
         return this.core.importSettingsBundle(payload, actor);
 
+      case 'cloud:markSynced':
+        requireAdmin();
+        this.db
+          .prepare(
+            `INSERT OR REPLACE INTO app_settings (setting_key, setting_value_json, updated_by, updated_at)
+             VALUES ('cloud_sync_state', ?, ?, datetime('now'))`
+          )
+          .run(
+            JSON.stringify({
+              lastBackupId: String(payload?.lastBackupId || ''),
+              lastSyncedAt: Number(payload?.lastSyncedAt || Date.now()),
+              schoolId: String(payload?.schoolId || ''),
+            }),
+            actor
+          );
+        return { ok: true };
+
       case 'notifications:markRead':
         this.db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(payload.id);
         return { ok: true };
@@ -418,5 +469,22 @@ export class ErpGateway {
       default:
         throw new Error(`Unknown ERP action: ${action}`);
     }
+    })();
+
+    if (
+      !READ_ONLY_ACTIONS.has(action) &&
+      action !== 'cloud:markSynced' &&
+      action !== 'backups:importFullData' &&
+      action !== 'notifications:markRead'
+    ) {
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO app_settings (setting_key, setting_value_json, updated_by, updated_at)
+           VALUES ('cloud_last_mutation_at', ?, ?, datetime('now'))`
+        )
+        .run(JSON.stringify(Date.now()), actor);
+    }
+
+    return dispatchActionResult;
   }
 }

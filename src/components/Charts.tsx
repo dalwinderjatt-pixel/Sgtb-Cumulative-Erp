@@ -411,3 +411,306 @@ export const StackedCategoryBarChart: React.FC<{
   );
 };
 
+export interface PerformanceTrendPoint {
+  label: string;
+  subLabel?: string;
+  averagePct: number | null;
+  passPct?: number | null;
+  diffFromPrev?: number | null;
+  studentsCount?: number;
+}
+
+export const PerformanceTrendChart: React.FC<{
+  data: PerformanceTrendPoint[];
+  height?: number;
+  emptyText?: string;
+  emptyActionLabel?: string;
+  onEmptyAction?: () => void;
+}> = ({
+  data,
+  height = 240,
+  emptyText = 'No exam marks entered yet to plot school performance trend.',
+  emptyActionLabel,
+  onEmptyAction,
+}) => {
+  const validPoints = (data || []).filter((d) => d.averagePct !== null && d.averagePct !== undefined && !Number.isNaN(Number(d.averagePct)));
+
+  if (!data || data.length === 0 || validPoints.length === 0) {
+    return (
+      <div
+        className="flex flex-col items-center justify-center gap-2.5 text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg px-4 text-center bg-slate-50/40"
+        style={{ height }}
+      >
+        <p className="max-w-sm leading-relaxed">{emptyText}</p>
+        {emptyActionLabel && onEmptyAction && (
+          <button
+            type="button"
+            onClick={onEmptyAction}
+            className="px-3 py-1.5 rounded-lg bg-[#0B1F3A] text-white text-[11px] font-semibold hover:bg-[#132D52] transition-colors"
+          >
+            {emptyActionLabel}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const width = 680;
+  const padLeft = 44;
+  const padRight = 32;
+  const padTop = 30;
+  const chartBottom = 186;
+  const usableW = width - padLeft - padRight;
+  const usableH = chartBottom - padTop;
+
+  const yForPct = (pct: number) => {
+    const clamped = Math.max(0, Math.min(100, pct));
+    return padTop + usableH - (clamped / 100) * usableH;
+  };
+
+  const xForIdx = (idx: number) =>
+    data.length === 1 ? padLeft + usableW / 2 : padLeft + (idx / (data.length - 1)) * usableW;
+
+  const avgNodes = data
+    .map((d, idx) => {
+      if (d.averagePct === null || d.averagePct === undefined || Number.isNaN(Number(d.averagePct))) return null;
+      return {
+        idx,
+        x: xForIdx(idx),
+        y: yForPct(Number(d.averagePct)),
+        val: Number(d.averagePct),
+        diff: d.diffFromPrev,
+        label: d.label,
+        subLabel: d.subLabel,
+        studentsCount: d.studentsCount,
+      };
+    })
+    .filter(Boolean) as Array<{
+    idx: number;
+    x: number;
+    y: number;
+    val: number;
+    diff?: number | null;
+    label: string;
+    subLabel?: string;
+    studentsCount?: number;
+  }>;
+
+  const passNodes = data
+    .map((d, idx) => {
+      if (d.passPct === null || d.passPct === undefined || Number.isNaN(Number(d.passPct))) return null;
+      return {
+        idx,
+        x: xForIdx(idx),
+        y: yForPct(Number(d.passPct)),
+        val: Number(d.passPct),
+        label: d.label,
+      };
+    })
+    .filter(Boolean) as Array<{ idx: number; x: number; y: number; val: number; label: string }>;
+
+  const hasPassSeries = passNodes.length > 0;
+  const avgLinePath = avgNodes.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+  const avgAreaPath =
+    avgNodes.length > 1
+      ? `${avgLinePath} L ${avgNodes[avgNodes.length - 1].x.toFixed(1)} ${chartBottom} L ${avgNodes[0].x.toFixed(1)} ${chartBottom} Z`
+      : '';
+  const passLinePath = passNodes.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ');
+
+  const gridTicks = [
+    { val: 0, label: '0%', color: '#CBD5E1', dashed: false },
+    { val: 33, label: '33%', color: '#FCA5A5', dashed: true },
+    { val: 60, label: '60%', color: '#CBD5E1', dashed: true },
+    { val: 75, label: '75%', color: '#CBD5E1', dashed: true },
+    { val: 100, label: '100%', color: '#CBD5E1', dashed: false },
+  ];
+
+  const gradId = 'perfTrendGrad';
+
+  return (
+    <div className="w-full space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold text-slate-600">
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="inline-flex items-center gap-1.5 text-[#0B1F3A]">
+            <span className="w-3 h-0.5 bg-[#1D74E4] inline-block rounded" />
+            <span>School Avg %</span>
+          </span>
+          {hasPassSeries && (
+            <span className="inline-flex items-center gap-1.5 text-emerald-700">
+              <span className="w-3 h-0 border-t-2 border-dashed border-emerald-600 inline-block" />
+              <span>Pass Rate %</span>
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1.5 text-slate-500">
+            <span className="w-3 h-0 border-t border-dashed border-red-300 inline-block" />
+            <span>33% Pass Mark</span>
+          </span>
+        </div>
+        <span className="text-[11px] text-slate-500 font-normal">Hover points for exam details</span>
+      </div>
+
+      <div className="w-full overflow-x-auto">
+        <svg
+          viewBox={`0 0 ${width} 238`}
+          className="w-full min-w-[460px] select-none"
+          style={{ height }}
+          role="img"
+          aria-label="Whole-school academic performance trend across examinations"
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#1D74E4" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="#1D74E4" stopOpacity="0.01" />
+            </linearGradient>
+          </defs>
+
+          {gridTicks.map((t) => {
+            const y = yForPct(t.val);
+            return (
+              <g key={t.val}>
+                <line
+                  x1={padLeft}
+                  y1={y}
+                  x2={width - padRight}
+                  y2={y}
+                  stroke={t.color}
+                  strokeWidth={t.val === 0 ? 1.2 : 1}
+                  strokeDasharray={t.dashed ? '4 4' : undefined}
+                />
+                <text
+                  x={padLeft - 8}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill={t.val === 33 ? '#B91C1C' : '#64748B'}
+                  fontWeight={t.val === 33 ? '700' : '500'}
+                >
+                  {t.label}
+                </text>
+              </g>
+            );
+          })}
+
+          {avgAreaPath && <path d={avgAreaPath} fill={`url(#${gradId})`} />}
+
+          {hasPassSeries && passNodes.length > 1 && (
+            <path
+              d={passLinePath}
+              fill="none"
+              stroke="#16A34A"
+              strokeWidth="2"
+              strokeDasharray="6 4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {avgNodes.length > 1 && (
+            <path
+              d={avgLinePath}
+              fill="none"
+              stroke="#1D74E4"
+              strokeWidth="3"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {passNodes.map((p) => (
+            <circle key={`pass-${p.idx}`} cx={p.x} cy={p.y} r="3.5" fill="#16A34A" stroke="#FFFFFF" strokeWidth="1.5">
+              <title>{`${p.label} Pass Rate: ${p.val.toFixed(1)}%`}</title>
+            </circle>
+          ))}
+
+          {avgNodes.map((p) => {
+            const dotColor =
+              p.diff === null || p.diff === undefined
+                ? '#1D74E4'
+                : p.diff > 0
+                  ? '#16A34A'
+                  : p.diff < 0
+                    ? '#DC2626'
+                    : '#1D74E4';
+            return (
+              <g key={`avg-${p.idx}`}>
+                <circle cx={p.x} cy={p.y} r="6" fill="#FFFFFF" stroke={dotColor} strokeWidth="2.8">
+                  <title>
+                    {`${p.label}: Avg ${p.val.toFixed(1)}%${
+                      p.studentsCount !== undefined ? ` (${p.studentsCount} students)` : ''
+                    }${
+                      p.diff !== null && p.diff !== undefined
+                        ? ` · ${p.diff > 0 ? `+${p.diff.toFixed(1)}% vs prev` : p.diff < 0 ? `${p.diff.toFixed(1)}% vs prev` : '0.0% vs prev'}`
+                        : ''
+                    }`}
+                  </title>
+                </circle>
+                <text
+                  x={p.x}
+                  y={Math.max(14, p.y - 12)}
+                  textAnchor="middle"
+                  fontSize="11.5"
+                  fill="#0B1F3A"
+                  fontWeight="800"
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
+                >
+                  {p.val.toFixed(1)}%
+                </text>
+              </g>
+            );
+          })}
+
+          {data.map((d, idx) => {
+            const x = xForIdx(idx);
+            const hasVal = d.averagePct !== null && d.averagePct !== undefined && !Number.isNaN(Number(d.averagePct));
+            const diff = d.diffFromPrev;
+            const deltaText =
+              diff === null || diff === undefined
+                ? hasVal
+                  ? 'Baseline'
+                  : 'Pending'
+                : diff > 0
+                  ? `▲ +${Number(diff).toFixed(1)}%`
+                  : diff < 0
+                    ? `▼ ${Number(diff).toFixed(1)}%`
+                    : '— 0.0%';
+            const deltaColor =
+              diff === null || diff === undefined
+                ? '#64748B'
+                : diff > 0
+                  ? '#15803D'
+                  : diff < 0
+                    ? '#B91C1C'
+                    : '#475569';
+            const shortLabel = d.label.length > 22 ? `${d.label.slice(0, 20)}…` : d.label;
+
+            return (
+              <g key={`lbl-${idx}`}>
+                <text
+                  x={x}
+                  y={chartBottom + 19}
+                  textAnchor="middle"
+                  fontSize="10.5"
+                  fill={hasVal ? '#0F172A' : '#94A3B8'}
+                  fontWeight={hasVal ? '700' : '500'}
+                >
+                  {shortLabel}
+                </text>
+                <text
+                  x={x}
+                  y={chartBottom + 34}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill={deltaColor}
+                  fontWeight="700"
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
+                >
+                  {deltaText}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </div>
+  );
+};

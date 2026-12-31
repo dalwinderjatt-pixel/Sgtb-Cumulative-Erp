@@ -71,6 +71,7 @@ export const EXAM_NAV_CHILD_IDS = [
   'cumulative',
   'merit',
   'result_analysis',
+  'blank_slip',
   'progress',
   'remedial',
 ];

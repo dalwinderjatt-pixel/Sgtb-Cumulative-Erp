@@ -3,10 +3,13 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { ErpGateway } from '../shared/services/erpGateway';
+import { resolveVerifiedCloudRole, verifyFirebaseGoogleToken } from '../shared/services/googleAuthVerifier';
 
 let mainWindow: BrowserWindow | null = null;
 let gateway: ErpGateway;
 let staticServer: http.Server | null = null;
+let isForceClosing = false;
+let hasPendingCloudSync = false;
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -64,7 +67,7 @@ function startDistStaticServer(distDir: string): Promise<number> {
     });
 
     server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, 'localhost', () => {
       staticServer = server;
       const addr = server.address();
       if (addr && typeof addr !== 'string') {
@@ -139,14 +142,14 @@ async function createWindow() {
   } else {
     const distDir = path.join(__dirname, '..', 'dist');
     const port = await startDistStaticServer(distDir);
-    await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+    await mainWindow.loadURL(`http://localhost:${port}/`);
   }
 
-  mainWindow.webContents.on('context-menu', (_e, props) => {
+  mainWindow.webContents.on('context-menu', (_e: unknown, props: { isEditable?: boolean; editFlags?: { canCopy?: boolean } }) => {
     const { Menu } = require('electron');
     const menu = Menu.buildFromTemplate([
       { role: 'cut', label: 'Cut', enabled: props.isEditable },
-      { role: 'copy', label: 'Copy', enabled: props.editFlags.canCopy },
+      { role: 'copy', label: 'Copy', enabled: props.editFlags?.canCopy },
       { role: 'paste', label: 'Paste', enabled: props.isEditable },
       { type: 'separator' },
       { role: 'selectAll', label: 'Select All' },
@@ -154,7 +157,16 @@ async function createWindow() {
     menu.popup();
   });
 
+  mainWindow.on('close', (event: { preventDefault: () => void }) => {
+    if (!isForceClosing && hasPendingCloudSync && mainWindow && !mainWindow.isDestroyed()) {
+      event.preventDefault();
+      mainWindow.webContents.send('erp:closeRequested');
+    }
+  });
+
   mainWindow.on('closed', () => {
+    isForceClosing = false;
+    hasPendingCloudSync = false;
     mainWindow = null;
   });
 }
@@ -185,6 +197,34 @@ function registerIpcHandlers() {
         : undefined;
     return gateway.auth.login(payload?.username, payload?.password, portal);
   });
+
+  ipcMain.handle(
+    'erp:loginWithGoogle',
+    async (_event: unknown, payload: { idToken: string; schoolId?: string; loginPortal?: 'principal' | 'staff' }) => {
+      const verified = await verifyFirebaseGoogleToken(String(payload?.idToken || ''));
+      const cloudAccess = await resolveVerifiedCloudRole(
+        String(payload?.idToken || ''),
+        verified,
+        payload?.schoolId
+      );
+      if (payload?.loginPortal === 'staff' && cloudAccess.role === 'Principal') {
+        throw new Error(
+          'This Google account is authorized as Principal only. Please sign in on the Principal Login tab.'
+        );
+      }
+      const result = gateway.auth.loginOrProvisionGoogleUser({
+        email: verified.email,
+        fullName: verified.name,
+        role: cloudAccess.role,
+      });
+      return {
+        ...result,
+        schoolId: cloudAccess.schoolId,
+        cloudRole: cloudAccess.role,
+        isSuperAdmin: cloudAccess.isSuperAdmin,
+      };
+    }
+  );
 
   ipcMain.handle('erp:logout', (_event: unknown, token: string) => {
     if (token) gateway.auth.logout(token);
@@ -260,6 +300,19 @@ function registerIpcHandlers() {
     }
     fs.copyFileSync(srcPath, saveResult.filePath);
     return { canceled: false, filePath: saveResult.filePath };
+  });
+
+  ipcMain.on('erp:setPendingCloudSync', (_event: unknown, pending: boolean) => {
+    hasPendingCloudSync = Boolean(pending);
+  });
+
+  ipcMain.handle('erp:confirmCloseWindow', () => {
+    isForceClosing = true;
+    hasPendingCloudSync = false;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.close();
+    }
+    return { ok: true };
   });
 }
 

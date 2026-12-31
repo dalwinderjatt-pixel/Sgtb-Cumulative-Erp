@@ -7,11 +7,15 @@ declare global {
       authStatus: () => Promise<AuthStatus>;
       claimPrincipal: (payload: { username: string; fullName: string; password: string }) => Promise<{ user: AuthUser; token: string }>;
       login: (payload: { username: string; password: string; loginPortal?: 'principal' | 'staff' }) => Promise<{ user: AuthUser; token: string }>;
+      loginWithGoogle: (payload: { idToken: string; schoolId?: string; loginPortal?: 'principal' | 'staff' }) => Promise<{ user: AuthUser; token: string; schoolId: string; cloudRole: 'Admin' | 'Principal'; isSuperAdmin: boolean }>;
       logout: (token: string) => Promise<{ ok: boolean }>;
       rpc: (token: string, action: string, payload?: any) => Promise<any>;
       printDocument: (options?: { landscape?: boolean; suggestedFileName?: string }) => Promise<{ ok: boolean; error?: string }>;
       printToPdf: (options?: { landscape?: boolean; suggestedFileName?: string }) => Promise<{ canceled: boolean; filePath?: string }>;
       exportBackupFile: (backupId: number) => Promise<{ canceled: boolean; filePath?: string }>;
+      setPendingCloudSync?: (pending: boolean) => void;
+      confirmCloseWindow?: () => Promise<{ ok: boolean }>;
+      onCloseRequested?: (callback: () => void) => () => void;
     };
   }
 }
@@ -150,6 +154,31 @@ export async function loginUser(
   return result;
 }
 
+export async function loginWithGoogle(
+  idToken: string,
+  schoolId?: string,
+  loginPortal?: 'principal' | 'staff'
+): Promise<{ user: AuthUser; token: string; schoolId: string; cloudRole: 'Admin' | 'Principal'; isSuperAdmin: boolean }> {
+  const result = window.erpApi
+    ? await window.erpApi.loginWithGoogle({ idToken, schoolId, loginPortal })
+    : await fetch('/api/auth/google', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getWebAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ idToken, schoolId, loginPortal }),
+      }).then(async (r) => {
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || 'Google sign-in failed');
+        return j;
+      });
+  if (!result?.token) {
+    throw new Error('Google sign-in failed to issue a session token.');
+  }
+  memoryToken = result.token;
+  hasActiveSession = true;
+  return result;
+}
+
 export async function logoutUser(): Promise<void> {
   const token = memoryToken;
   memoryToken = '';
@@ -183,6 +212,7 @@ const DATA_MUTATING_ACTIONS = new Set([
   'exams:validateWeightages',
   'exams:lockOrApprove',
   'exams:saveGradingRule',
+  'exams:saveSchedule',
   'exams:mergeThirdLangToPus',
   'marks:saveBatch',
   'marks:saveCoScholastic',
@@ -198,20 +228,37 @@ const DATA_MUTATING_ACTIONS = new Set([
   'masters:saveProfile',
   'masters:saveRoom',
   'masters:saveMeta',
+  'users:create',
+  'users:resetPassword',
+  'users:toggleActive',
   'users:saveModuleConfig',
   'users:savePermissions',
   'settings:savePreferences',
   'settings:importBundle',
   'students:save',
+  'students:recalculateRoll',
   'students:withdraw',
   'students:delete',
   'students:bulkDelete',
   'students:promote',
+  'students:addDoc',
   'students:bulkImport',
   'students:saveSubjectChoices',
   'students:saveSubjectChoicesBatch',
   'attendance:saveBatch',
   'remedial:save',
+  'fees:saveHead',
+  'fees:saveStructure',
+  'fees:collect',
+  'fees:cancelOrRefund',
+  'fees:overrideEligibility',
+  'accounting:saveAccount',
+  'accounting:postJournal',
+  'timetable:saveSlot',
+  'timetable:autoGenerate',
+  'seating:generate',
+  'seating:swap',
+  'backups:restore',
   'backups:importFullData',
 ]);
 

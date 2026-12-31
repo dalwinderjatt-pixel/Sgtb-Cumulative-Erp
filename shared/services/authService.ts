@@ -150,8 +150,17 @@ export class AuthService {
         }
       | undefined;
 
-    if (!row || !row.active) {
-      throw new Error('Invalid username or inactive account.');
+    if (!row) {
+      if (this.isUsingDefaultAdmin()) {
+        throw new Error(
+          `Username "${cleanUser}" is not present on this server yet (web server storage resets after idle restarts — use the Windows EXE for permanent local storage, or sign in with default admin / admin).`
+        );
+      }
+      throw new Error(`Username "${cleanUser}" not found.`);
+    }
+
+    if (!row.active) {
+      throw new Error('This account is inactive. Please ask Super Admin to re-enable it.');
     }
 
     if (loginPortal === 'principal' && row.role !== 'Principal') {
@@ -178,6 +187,60 @@ export class AuthService {
       active: row.active,
     };
     const token = this.createSession(row.id);
+    return { user, token };
+  }
+
+  loginOrProvisionGoogleUser(payload: {
+    email: string;
+    fullName: string;
+    role: 'Admin' | 'Principal';
+  }): { user: AuthUser; token: string } {
+    const email = (payload.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      throw new Error('A valid verified Google email is required.');
+    }
+    const role: UserRole = payload.role === 'Principal' ? 'Principal' : 'Admin';
+    const fullName = (payload.fullName || email).trim().slice(0, 120) || (role === 'Admin' ? 'Super Admin' : 'Principal');
+
+    const existing = this.db
+      .prepare('SELECT id, username, full_name, role, active FROM users WHERE username = ?')
+      .get(email) as
+      | {
+          id: number;
+          username: string;
+          full_name: string;
+          role: UserRole;
+          active: number;
+        }
+      | undefined;
+
+    let userId: number;
+    let resolvedName = fullName;
+    if (existing) {
+      if (!existing.active) {
+        throw new Error('This account has been deactivated locally by Super Admin.');
+      }
+      resolvedName = fullName || existing.full_name;
+      this.db
+        .prepare('UPDATE users SET full_name = ?, role = ? WHERE id = ?')
+        .run(resolvedName, role, existing.id);
+      userId = existing.id;
+    } else {
+      const unguessableHash = hashPassword(crypto.randomBytes(32).toString('hex'));
+      const res = this.db
+        .prepare('INSERT INTO users (username, full_name, role, password_hash, active) VALUES (?, ?, ?, ?, 1)')
+        .run(email, resolvedName, role, unguessableHash);
+      userId = Number(res.lastInsertRowid);
+    }
+
+    const user: AuthUser = {
+      id: userId,
+      username: email,
+      fullName: resolvedName,
+      role,
+      active: 1,
+    };
+    const token = this.createSession(userId);
     return { user, token };
   }
 

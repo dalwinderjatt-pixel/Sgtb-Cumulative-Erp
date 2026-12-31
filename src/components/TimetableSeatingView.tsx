@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, Calendar, Eye, Printer, Sparkles, Users } from 'lucide-react';
+import { filterExamsForClass, getExamScopeLabel, pickEquivalentExamId } from '../../shared/config/exams';
 import { erpRpc } from '../services/apiClient';
 import { exportPrintPdf, openPrintPreview } from '../utils/excel';
 import { SchoolCrest } from './SchoolCrest';
@@ -8,6 +9,7 @@ interface TimetableSeatingProps {
   masters: any;
   sessionId: number;
   initialSubTab?: 'timetable' | 'seating' | 'desk_slips' | 'room_board' | 'admit_cards';
+  navTick?: number;
 }
 
 const DAYS = [
@@ -25,11 +27,12 @@ export const TimetableSeatingView: React.FC<TimetableSeatingProps> = ({
   masters,
   sessionId,
   initialSubTab = 'timetable',
+  navTick = 0,
 }) => {
   const [subTab, setSubTab] = useState(initialSubTab);
   useEffect(() => {
     setSubTab(initialSubTab);
-  }, [initialSubTab]);
+  }, [initialSubTab, navTick]);
 
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
@@ -112,6 +115,10 @@ export const TimetableSeatingView: React.FC<TimetableSeatingProps> = ({
   const [admitClassId, setAdmitClassId] = useState<number>(masters?.classes?.[12]?.id || masters?.classes?.[0]?.id || 1);
   const [admitData, setAdmitData] = useState<any>(null);
 
+  const activeExamsAll = (masters?.exams || []).filter((e: any) => e.isActive !== 0);
+  const admitClassObj = (masters?.classes || []).find((c: any) => c.id === admitClassId) || null;
+  const admitExams = filterExamsForClass(activeExamsAll, admitClassObj);
+
   useEffect(() => {
     const activeCls = masters?.classes || [];
     if (activeCls.length > 0) {
@@ -124,6 +131,13 @@ export const TimetableSeatingView: React.FC<TimetableSeatingProps> = ({
       }
     }
   }, [masters]);
+
+  useEffect(() => {
+    if (subTab === 'admit_cards' && admitExams.length > 0 && !admitExams.some((e: any) => e.id === seatExamId)) {
+      const eq = pickEquivalentExamId(seatExamId, activeExamsAll, admitClassObj);
+      if (eq) setSeatExamId(eq);
+    }
+  }, [subTab, admitClassId, masters?.exams]);
 
   const loadSeating = async () => {
     if (!seatExamId || !seatRoomId) return;
@@ -361,7 +375,14 @@ export const TimetableSeatingView: React.FC<TimetableSeatingProps> = ({
                 <div>
                   <label className="block font-semibold text-slate-600 mb-1">Exam</label>
                   <select value={seatExamId} onChange={(e) => setSeatExamId(Number(e.target.value))} className="px-2.5 py-1.5 border border-slate-300 rounded-lg">
-                    {(masters?.exams || []).map((ex: any) => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
+                    {(masters?.exams || []).map((ex: any) => (
+                      <option key={ex.id} value={ex.id}>
+                        {ex.name}
+                        {ex.applicableClasses && ex.applicableClasses !== 'ALL'
+                          ? ` (${getExamScopeLabel(ex.applicableClasses)})`
+                          : ''}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -625,7 +646,7 @@ export const TimetableSeatingView: React.FC<TimetableSeatingProps> = ({
           <div className="no-print bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-3 text-xs items-center">
               <select value={seatExamId} onChange={(e) => setSeatExamId(Number(e.target.value))} className="px-2.5 py-1.5 border border-slate-300 rounded-lg">
-                {(masters?.exams || []).map((ex: any) => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
+                {admitExams.map((ex: any) => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
               </select>
               <select value={admitClassId} onChange={(e) => setAdmitClassId(Number(e.target.value))} className="px-2.5 py-1.5 border border-slate-300 rounded-lg">
                 {(masters?.classes || []).map((c: any) => <option key={c.id} value={c.id}>{c.name}</option>)}
